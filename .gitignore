@@ -1,0 +1,7 @@
+node_modules/
+.backup/
+.workmate/
+wxbuild/
+project.private.config.json
+*.log
+.DS_Store
