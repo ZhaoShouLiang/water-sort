@@ -1,13 +1,13 @@
 // js/app.js —— 应用主逻辑:装配 game/renderer/ads/sfx/tracker,处理输入、动画时序与广告闭环。
 import { CONFIG, CHAPTERS } from './config.js';
-import { GameController } from './core/game.js';
+import { GameController, buildChallengePool } from './core/game.js';
 import { probeSolvable, solve } from './core/solver.js';
 import { canPour } from './core/state.js';
 import { Renderer } from './render/renderer.js';
 import { AdManager } from './ads/ads.js';
 import { initSfx, unlock, sfx, isMuted, setMuted } from './audio/sfx.js';
 import { Tracker } from './stats/tracker.js';
-import { bindPointer, getStageSize, onResize, toast, storage, raf, vibrate } from './adapter.js';
+import { bindPointer, getStageSize, onResize, toast, storage, raf, vibrate, isWechat } from './adapter.js';
 import { LEVELS } from './levels-data.js';
 import { clamp } from './utils.js';
 
@@ -27,13 +27,14 @@ export class GameApp {
       overlayParent: this.parent
     });
 
-    // 控制器
-    this.game = new GameController({ onChange: (ev) => this.onGameChange(ev) });
+    // 控制器(前期灵感池跨关卡共享并持久化)
+    this.game = new GameController({ onChange: (ev) => this.onGameChange(ev), persistEnergy: true });
 
     // 渲染器
     this.renderer = new Renderer(parent, getStageSize(parent));
     this.renderer.onPourEnd = (move) => this.onPourEnd(move);
-    this.renderer.adsAvailable = this.ads.canShow('undo') || this.ads.canShow('hint') || this.ads.canShow('addBottle');
+    this.renderer.adsAvailable = CONFIG.ads.enabled &&
+      (this.ads.canShow('undo') || this.ads.canShow('hint') || this.ads.canShow('addBottle'));
 
     // 音效(读取静音设置)
     initSfx();
@@ -46,6 +47,18 @@ export class GameApp {
     this.tutorialKey = 'ws_tutorial_done';
     let saved = storage.get(this.progressKey, 0);
     if (typeof saved !== 'number' || saved < 0 || saved >= LEVELS.length) saved = 0;
+    // 好友分享卡片冷启动:query 带合法 level(1~400)时直接落到该关,但不覆盖玩家原 ws_progress 进度
+    this.shareLaunchLevel = 0;
+    try {
+      if (isWechat() && typeof wx.getLaunchOptionsSync === 'function') {
+        const q = (wx.getLaunchOptionsSync() || {}).query || {};
+        const lv = parseInt(q.level, 10);
+        if (Number.isInteger(lv) && lv >= 1 && lv <= LEVELS.length) {
+          saved = lv - 1;
+          this.shareLaunchLevel = lv;
+        }
+      }
+    } catch (e) { /* 读取启动参数失败时按正常进度启动 */ }
     const bestMap = storage.get(this.bestKey, {});
     this.renderer.bestMap = bestMap && typeof bestMap === 'object' ? bestMap : {};
     const starMap = storage.get(this.starKey, {});
@@ -64,11 +77,24 @@ export class GameApp {
     this.tutorialDone = !!storage.get(this.tutorialKey, false);
     this.tutorial = null;
 
+    // 宗师挑战:精选第 3、4 章高压关组成独立挑战序列;普通选关不丢星,随时可进可退
+    this.challengePool = buildChallengePool();
+    this.challengePoolSet = new Set(this.challengePool);
+    this.challenge = { active: false, pos: 0 };
+    const cs = storage.get('ws_challenge_stats', null);
+    this.challengeStats = cs && typeof cs === 'object' ? { wins: cs.wins || 0 } : { wins: 0 };
+    this.renderer.challengeSet = this.challengePoolSet;
+    this.renderer.challengeStats = this.challengeStats;
+
     this.game.loadLevel(saved);
     this.setupTutorial();
+    this.setupShare();
 
     // 主循环
     this.clock = 0;
+    if (this.shareLaunchLevel) {
+      this.after(300, () => toast(`好友向你发起第 ${this.shareLaunchLevel} 关挑战，接招吧！`));
+    }
     this.lastT = 0;
     this.running = true;
     this.loop = this.loop.bind(this);
@@ -108,7 +134,7 @@ export class GameApp {
     const btn = this.renderer.hitButton(x, y);
     if (btn) {
       // 过关面板出现后,面板之外的被遮住的按钮不再响应
-      if (this.renderer.win && btn.act !== 'next' && btn.act !== 'retry') return;
+      if (this.renderer.win && btn.act !== 'next' && btn.act !== 'retry' && btn.act !== 'challenge' && btn.act !== 'share') return;
       this.pressedBtn = btn;
       this.renderer.setPressed(btn.id);
       if (btn.act === 'undo') {
@@ -244,13 +270,16 @@ export class GameApp {
       } else if (act === 'selChapter') {
         sfx.click();
         this.renderer.setSelectChapter(btn ? btn.chapter : 0);
+      } else if (act === 'challenge') {
+        sfx.click();
+        this.startChallenge();
       }
       return;
     }
 
     const g = this.game;
     const panel = !!this.renderer.win;
-    if (panel && act !== 'next' && act !== 'retry' && act !== 'select') return;
+    if (panel && act !== 'next' && act !== 'retry' && act !== 'select' && act !== 'challenge' && act !== 'share') return;
     sfx.click();
 
     switch (act) {
@@ -259,7 +288,10 @@ export class GameApp {
         break;
       case 'restart':
       case 'retry':
-        this.loadLevel(g.levelIndex);
+        this.loadLevel(g.levelIndex, this.challenge.active);
+        break;
+      case 'challenge':
+        this.startChallenge();
         break;
       case 'sound':
         setMuted(!isMuted());
@@ -269,19 +301,28 @@ export class GameApp {
         this.doUndo(true);
         break;
       case 'hint': {
-        if (g.won) return;
-        if (g.hintRemaining > 0) {
-          g.hintRemaining--;
-          if (!g.hint()) g.hintRemaining++; // 无解可提示时不扣次数
-        } else {
-          this.withAd('hint', () => g.hint());
+        if (g.won || g.inputLocked) return;
+        const r = g.requestHint(Date.now());
+        if (!r.ok) {
+          if (r.reason === 'unsolvable') {
+            toast(this.deadlocked ? '当前局面已无解，先撤销一步试试' : '暂时没找到稳妥提示，可撤销或换个思路');
+          }
+          break;
+        }
+        if (r.needAd) {
+          // 只有开关开启且玩家完整看完激励视频后才发放完整指路
+          this.withAd('hint', () => { g.hint(); });
         }
         break;
       }
       case 'addBottle': {
         if (!g.canAddBottle()) {
-          toast('本关加瓶已达上限');
+          toast(CONFIG.ads.enabled ? '本关加瓶已达上限' : '本关免费加瓶已用完，可撤销换个思路');
           return;
+        }
+        if (!CONFIG.ads.enabled) {
+          if (g.addExtraBottle(CONFIG.freeAddBottlesEarly)) this.checkDeadlock();
+          break;
         }
         this.withAd('addBottle', () => {
           if (g.addExtraBottle()) this.checkDeadlock();
@@ -290,6 +331,9 @@ export class GameApp {
       }
       case 'next':
         this.nextLevel();
+        break;
+      case 'share':
+        this.doShare(true);
         break;
       default:
         break;
@@ -301,6 +345,14 @@ export class GameApp {
   doUndo(allowAd) {
     const g = this.game;
     if (this.scene !== 'game' || g.won || g.inputLocked || !g.canUndo()) return false;
+    if (!CONFIG.ads.enabled || g.undoUnlimited) {
+      const ok = g.undo();
+      if (ok) {
+        this.checkDeadlock();
+        this.callTrackerSummary();
+      }
+      return ok;
+    }
     if (g.undoRemaining > 0) {
       g.undoRemaining--;
       g.undo();
@@ -331,7 +383,7 @@ export class GameApp {
     const ok = this.doUndo(false);
     if (ok) h.fired = true;
     // 免费次数耗尽、历史已退空或本次未成功:立即停止后续连发(但保留 hold 供松手识别,不补刀)
-    if (!ok || this.game.undoRemaining <= 0 || !this.game.canUndo()) {
+    if (!ok || (!this.game.undoUnlimited && this.game.undoRemaining <= 0) || !this.game.canUndo()) {
       h.stopped = true;
       return;
     }
@@ -351,7 +403,10 @@ export class GameApp {
   }
 
   setDeadlocked(v) {
-    if (v && !this.deadlocked) sfx.deadlock();
+    if (v && !this.deadlocked) {
+      sfx.deadlock();
+      this.game.resetHintLadder(); // 死局横幅优先,清掉旧提示文案避免叠层
+    }
     this.deadlocked = !!v;
     this.renderer.deadlocked = !!v;
   }
@@ -402,6 +457,24 @@ export class GameApp {
       if (j !== src && canPour({ bottles }, src, j)) return j;
     }
     return null;
+  }
+
+  // ---- 宗师挑战:用玩家已通关爱数做成熟度门槛,冷启动后期自然把高手引向硬骨头 ----
+
+  clearedLevelCount() {
+    let n = 0;
+    for (const k in this.renderer.starMap) if (this.renderer.starMap[k] > 0) n++;
+    return n;
+  }
+
+  startChallenge() {
+    const pool = this.challengePool;
+    let pos = pool.findIndex((idx) => !(this.renderer.starMap[idx] > 0));
+    if (pos < 0) pos = 0; // 全通关后从头循环挑战
+    this.challenge.active = true;
+    this.challenge.pos = pos;
+    this.loadLevel(pool[pos], true);
+    toast(`宗师挑战 · 第 ${pos + 1}/${pool.length} 场`);
   }
 
   finishTutorial() {
@@ -467,6 +540,10 @@ export class GameApp {
       this.setDeadlocked(false);
       const stats = this.game.winStats();
       this.tracker.recordClear(stats.levelIndex, stats.moves, stats.extraBottles);
+      if (this.challenge.active) {
+        this.challengeStats.wins++;
+        storage.set('ws_challenge_stats', this.challengeStats);
+      }
       const isLast = stats.levelIndex + 1 >= LEVELS.length;
       // 最佳步数记录
       const prevBest = this.renderer.bestMap[stats.levelIndex];
@@ -482,7 +559,17 @@ export class GameApp {
         storage.set(this.starKey, this.renderer.starMap);
       }
       this.after(450, () => {
-        this.renderer.showWin({ stars: stats.stars, moves: stats.moves, minMoves: stats.minMoves, isNewBest, isLast });
+        const readyForHard = this.clearedLevelCount() >= CONFIG.challenge.inviteAfterClears;
+        this.renderer.showWin({
+          stars: stats.stars,
+          moves: stats.moves,
+          minMoves: stats.minMoves,
+          isNewBest,
+          isLast: !this.challenge.active && isLast,
+          inChallenge: this.challenge.active,
+          showChallenge: !this.challenge.active && readyForHard,
+          inviteReady: readyForHard
+        });
         sfx.win();
       });
     } else if (!move.win) {
@@ -492,7 +579,7 @@ export class GameApp {
 
   // ---- 关卡流转 ----
 
-  loadLevel(index) {
+  loadLevel(index, keepChallenge) {
     this.wonShown = false;
     this.drag = null;
     this.pressedBtn = null;
@@ -500,6 +587,7 @@ export class GameApp {
     this.selDrag = null;
     this.scene = 'game';
     this.renderer.scene = 'game';
+    if (!keepChallenge) this.challenge.active = false;
     this.setDeadlocked(false);
     this.game.loadLevel(index);
     storage.set(this.progressKey, index);
@@ -510,6 +598,15 @@ export class GameApp {
   nextLevel() {
     const g = this.game;
     this.renderer.hideWin();
+    if (this.challenge.active) {
+      this.challenge.pos++;
+      if (this.challenge.pos >= this.challengePool.length) {
+        this.challenge.pos = 0;
+        toast('宗师挑战完成一轮，开启新一轮！');
+      }
+      this.loadLevel(this.challengePool[this.challenge.pos], true);
+      return;
+    }
     if (g.levelIndex + 1 >= LEVELS.length) {
       this.loadLevel(0); // 全部通关后从头开始
       return;
@@ -547,6 +644,9 @@ export class GameApp {
     this.updateUndoHold();
     const view = this.game.getView();
     if (this.scene === 'game') view.tutorial = this.tutorialViewData();
+    view.inChallenge = this.challenge.active;
+    view.challengePos = this.challenge.pos + 1;
+    view.challengeTotal = this.challengePool.length;
     this.renderer.draw(view, dt);
     raf(this.loop);
   }
@@ -555,8 +655,65 @@ export class GameApp {
     if (this.onTrackerSummary) this.onTrackerSummary(this.tracker.summary());
   }
 
+  // ---- 微信分享(纯自愿卡片转发:不调剪切板/用户信息接口、不发网络请求,兼容单机模式与零隐私承诺) ----
+
+  setupShare() {
+    this.shareBound = false;
+    this.shareHandler = null;
+    if (!isWechat() || typeof wx === 'undefined') return;
+    try {
+      if (typeof wx.showShareMenu === 'function') {
+        wx.showShareMenu({ menus: ['shareAppMessage'] });
+      }
+      if (typeof wx.onShareAppMessage === 'function') {
+        this.shareHandler = () => this.buildSharePayload(false);
+        wx.onShareAppMessage(this.shareHandler);
+        this.shareBound = true;
+      }
+    } catch (e) { /* 分享组件不可用时静默降级,不影响主玩法 */ }
+  }
+
+  buildSharePayload(fromWin) {
+    const g = this.game;
+    const lvNum = g.levelIndex + 1;
+    if (fromWin) {
+      const moves = this.renderer.win ? this.renderer.win.moves : g.state.moves;
+      const prefix = this.challenge.active ? '宗师挑战局拿下！' : '';
+      return {
+        title: `${prefix}我在「脑子倒进水」第 ${lvNum} 关只用了 ${moves} 步，你能比我更少吗？`,
+        query: `level=${lvNum}`
+      };
+    }
+    return {
+      title: `「脑子倒进水」第 ${lvNum} 关有点烧脑又解压，来比比谁步数少！`,
+      query: `level=${lvNum}`
+    };
+  }
+
+  doShare(fromWin) {
+    if (!isWechat() || typeof wx === 'undefined') {
+      toast('微信小游戏内可一键发给好友挑战');
+      return false;
+    }
+    if (typeof wx.shareAppMessage !== 'function') {
+      toast('可点右上角菜单「发送给朋友」转发挑战');
+      return false;
+    }
+    try {
+      wx.shareAppMessage(this.buildSharePayload(fromWin));
+      return true;
+    } catch (e) {
+      toast('暂时无法唤起分享，可点右上角菜单转发');
+      return false;
+    }
+  }
+
   destroy() {
     this.running = false;
+    if (this.shareBound && typeof wx !== 'undefined' && typeof wx.offShareAppMessage === 'function') {
+      try { wx.offShareAppMessage(this.shareHandler); } catch (e) {}
+    }
+    this.shareBound = false;
     if (this.unbindInput) this.unbindInput();
   }
 }

@@ -6,6 +6,7 @@ import { GameApp } from '../js/app.js';
 import { probeSolvable, solve } from '../js/core/solver.js';
 import { canPour, pour } from '../js/core/state.js';
 import { tubeGeom } from '../js/render/draw.js';
+import { CONFIG } from '../js/config.js';
 
 function boot() {
   const env = installFakeWx({ record: true, dpr: 2 });
@@ -108,44 +109,82 @@ test('死局预警:真实倒进死局落稳后弹出警告,撤销一步救回后
   const undoBtn = app.renderer.buttons.find((b) => b.id === 'undo');
   env.tap(undoBtn.x + undoBtn.w / 2, undoBtn.y + undoBtn.h / 2);
   env.step(5);
-  assert.equal(app.game.undoRemaining, 2, '撤销消耗 1 次免费额度');
+  assert.equal(app.game.undoRemaining, 3, '前期零广告模式撤销不扣免费计数');
+  assert.deepEqual(app.game.state.bottles, prevBottles, '撤销一步回到倒进死局前的有解局面');
   assert.equal(app.deadlocked, false, '撤销回有解局面后警告消除');
   app.destroy();
 });
 
-test('长按撤销:按住连续回退,免费额度耗尽即停,松手不补刀也不触发广告', () => {
-  const { env, app } = boot();
-  const res = solve(app.game.state.bottles, 100000);
-  for (let i = 0; i < 4; i++) {
-    const mv = res.moves[i];
-    env.tap(center(app, mv.from).x, center(app, mv.from).y);
+test('长按撤销(变现期):按住连续回退,免费额度耗尽即停,松手不补刀也不触发广告', () => {
+  const prevEnabled = CONFIG.ads.enabled;
+  CONFIG.ads.enabled = true;
+  try {
+    const { env, app } = boot();
+    const res = solve(app.game.state.bottles, 100000);
+    for (let i = 0; i < 4; i++) {
+      const mv = res.moves[i];
+      env.tap(center(app, mv.from).x, center(app, mv.from).y);
+      env.step(2);
+      env.tap(center(app, mv.to).x, center(app, mv.to).y);
+      env.step(90);
+    }
+    assert.equal(app.game.state.moves, 4);
+    assert.equal(app.game.undoRemaining, 3);
+
+    let adCalls = 0;
+    const origAd = app.withAd.bind(app);
+    app.withAd = (...a) => { adCalls++; return origAd(...a); };
+
     env.step(2);
-    env.tap(center(app, mv.to).x, center(app, mv.to).y);
-    env.step(90);
+    const undoBtn = app.renderer.buttons.find((b) => b.id === 'undo');
+    const ux = undoBtn.x + undoBtn.w / 2;
+    const uy = undoBtn.y + undoBtn.h / 2;
+    app.onDown(ux, uy);
+    env.step(70);
+    assert.equal(app.game.state.moves, 1, '4 步退掉 3 次免费额度后停在第 1 步');
+    assert.equal(app.game.undoRemaining, 0);
+    assert.ok(app.undoHold && app.undoHold.stopped, '免费次数耗尽当刻已停止连发');
+    assert.ok(app.undoHold.longTriggered, '已标记进入过长按');
+
+    app.onUp(ux, uy);
+    env.step(2);
+    assert.equal(app.game.state.moves, 1, '松手没有额外多撤销');
+    assert.equal(adCalls, 0, '长按+松手全程未触发广告');
+    app.destroy();
+  } finally {
+    CONFIG.ads.enabled = prevEnabled;
   }
-  assert.equal(app.game.state.moves, 4);
-  assert.equal(app.game.undoRemaining, 3);
+});
 
-  let adCalls = 0;
-  const origAd = app.withAd.bind(app);
-  app.withAd = (...a) => { adCalls++; return origAd(...a); };
-
-  env.step(2);
-  const undoBtn = app.renderer.buttons.find((b) => b.id === 'undo');
-  const ux = undoBtn.x + undoBtn.w / 2;
-  const uy = undoBtn.y + undoBtn.h / 2;
-  app.onDown(ux, uy);
-  env.step(70);
-  assert.equal(app.game.state.moves, 1, '4 步退掉 3 次免费额度后停在第 1 步');
-  assert.equal(app.game.undoRemaining, 0);
-  assert.ok(app.undoHold && app.undoHold.stopped, '免费次数耗尽当刻已停止连发');
-  assert.ok(app.undoHold.longTriggered, '已标记进入过长按');
-
-  app.onUp(ux, uy);
-  env.step(2);
-  assert.equal(app.game.state.moves, 1, '松手没有额外多撤销');
-  assert.equal(adCalls, 0, '长按+松手全程未触发广告');
-  app.destroy();
+test('长按撤销(前期零广告):不限免费次数连退到底,历史退空自停且全程零广告', () => {
+  const prevEnabled = CONFIG.ads.enabled;
+  CONFIG.ads.enabled = false;
+  try {
+    const { env, app } = boot();
+    const res = solve(app.game.state.bottles, 100000);
+    for (let i = 0; i < 4; i++) {
+      const mv = res.moves[i];
+      env.tap(center(app, mv.from).x, center(app, mv.from).y);
+      env.step(2);
+      env.tap(center(app, mv.to).x, center(app, mv.to).y);
+      env.step(90);
+    }
+    assert.equal(app.game.state.moves, 4);
+    let adCalls = 0;
+    app.withAd = () => { adCalls++; };
+    const undoBtn = app.renderer.buttons.find((b) => b.id === 'undo');
+    const ux = undoBtn.x + undoBtn.w / 2;
+    const uy = undoBtn.y + undoBtn.h / 2;
+    app.onDown(ux, uy);
+    env.step(120);
+    app.onUp(ux, uy);
+    env.step(2);
+    assert.equal(app.game.state.moves, 0, '4 步历史全部免费退回');
+    assert.equal(adCalls, 0, '全程未触发广告');
+    app.destroy();
+  } finally {
+    CONFIG.ads.enabled = prevEnabled;
+  }
 });
 
 test('长按撤销:手指滑出按钮取消连退,普通单击撤销仍正常', () => {
@@ -158,12 +197,12 @@ test('长按撤销:手指滑出按钮取消连退,普通单击撤销仍正常', 
   app.onMove(10, 10);
   assert.equal(app.undoHold, null);
   app.onUp(10, 10);
-  assert.equal(app.game.undoRemaining, 3, '滑出取消未消耗次数');
+  assert.equal(app.game.undoRemaining, 3, '前期不限次模式计数保持不变');
 
   env.step(2);
   env.tap(undoBtn.x + undoBtn.w / 2, undoBtn.y + undoBtn.h / 2); // 普通快速点按
   env.step(3);
-  assert.equal(app.game.undoRemaining, 2, '普通单击撤销退 1 次');
+  assert.equal(app.game.state.moves, 0, '普通单击撤销正常退 1 步');
   assert.equal(app.game.state.moves, 0);
   app.destroy();
 });

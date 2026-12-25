@@ -13,10 +13,11 @@ export class AdManager {
     this.videoAds = {}; // action -> ad
     this.pending = null; // 正在展示、等待关闭回调的那一次 {resolve, action}
     this.overlayParent = overlayParent || null; // web 模拟广告的挂载容器(默认 body)
-    if (isWechat()) this.initWechatAds();
+    if (CONFIG.ads.enabled && isWechat()) this.initWechatAds();
   }
 
   initWechatAds() {
+    if (!CONFIG.ads.enabled || !isWechat()) return;
     const ids = CONFIG.ads.unitIds;
     for (let i = 0; i < ACTIONS.length; i++) {
       const key = ACTIONS[i];
@@ -40,14 +41,17 @@ export class AdManager {
     }
   }
 
-  // 对应操作是否可以通过看广告获得:web 恒为 true(有模拟广告),微信需已配置广告位
+  // 对应操作是否可以通过看广告获得:未开启商业化(ads.enabled=false)恒为 false
   canShow(action) {
+    if (!CONFIG.ads.enabled) return false;
     if (!isWechat()) return true;
     return !!this.videoAds[action];
   }
 
   // 展示激励视频。返回 Promise<boolean>,true 表示看完并发放奖励。
+  // 零广告模式下直接 resolve(false),绝不创建模拟广告弹窗或触碰微信广告组件。
   show(action) {
+    if (!CONFIG.ads.enabled) return Promise.resolve(false);
     const self = this;
     return new Promise((resolve) => {
       if (isWechat()) self._showWechat(action, resolve);

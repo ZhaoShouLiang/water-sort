@@ -12,10 +12,11 @@ function newGame() {
   return g;
 }
 
-test('进入关卡时免费额度应按配置初始化(旧版这里恒为 0,导致撤销/提示永远走广告)', () => {
+test('进入关卡时免费额度按运营阶段初始化(前期撤销不限次+全局灵感池,变现期按配置发每关次数)', () => {
   const g = newGame();
   assert.equal(g.undoRemaining, CONFIG.freeUndosPerLevel);
-  assert.equal(g.hintRemaining, CONFIG.freeHintsPerLevel);
+  assert.equal(g.undoUnlimited, !CONFIG.ads.enabled);
+  assert.equal(g.hintRemaining, CONFIG.ads.enabled ? CONFIG.freeHintsPerLevel : CONFIG.hints.initialEnergy);
   assert.equal(g.extraBottlesUsed, 0);
   assert.equal(g.won, false);
   assert.equal(g.selected, null);

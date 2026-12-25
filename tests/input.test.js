@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { GameApp } from '../js/app.js';
 import { installFakeWx } from '../scripts/fake-wx.mjs';
+import { CONFIG } from '../js/config.js';
 
 function center(app, i) {
   const p = app.renderer.layout.positions[i];
@@ -75,7 +76,7 @@ test('微信端:倒水动画期间忽略点按,动画结束后解锁', () => {
   app.destroy();
 });
 
-test('微信端:撤销按钮使用免费次数,不弹广告', () => {
+test('微信端:前期零广告模式撤销按钮免费不限次,不弹广告也不扣额度', () => {
   const env = installFakeWx();
   const app = new GameApp({ parent: null });
   env.step(3);
@@ -90,8 +91,9 @@ test('微信端:撤销按钮使用免费次数,不弹广告', () => {
   env.tap(undoBtn.x + undoBtn.w / 2, undoBtn.y + undoBtn.h / 2);
   env.step(2);
   assert.equal(app.game.state.moves, 0, '点击撤销后回到上一步');
-  assert.equal(app.game.undoRemaining, 2, '消耗一次免费撤销');
-  assert.deepEqual(env.toasts, [], '免费次数内不应出现广告相关提示');
+  assert.equal(app.game.undoUnlimited, true);
+  assert.equal(app.game.undoRemaining, CONFIG.freeUndosPerLevel, '不限次模式不扣免费计数');
+  assert.deepEqual(env.toasts, [], '全程不应出现广告相关提示');
   app.destroy();
 });
 

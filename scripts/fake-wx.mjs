@@ -54,6 +54,10 @@ export function createFakeWx({ width = 375, height = 667, dpr = 2, record = fals
   const rafQueue = [];
   const toasts = [];
   const store = new Map();
+  const shareMenuCalls = [];
+  const shareCalls = [];
+  const shareHandlers = [];
+  const launchState = { query: {} };
   const ctx = makeCtx(record ? ops : null);
   let now = 1000;
 
@@ -88,7 +92,15 @@ export function createFakeWx({ width = 375, height = 667, dpr = 2, record = fals
       return rafQueue.length;
     },
     vibrateShort: () => {},
-    onWindowResize: () => {}
+    onWindowResize: () => {},
+    showShareMenu: (o) => { shareMenuCalls.push(o); },
+    onShareAppMessage: (fn) => { shareHandlers.push(fn); },
+    offShareAppMessage: (fn) => {
+      const i = shareHandlers.indexOf(fn);
+      if (i >= 0) shareHandlers.splice(i, 1);
+    },
+    shareAppMessage: (o) => { shareCalls.push(o); },
+    getLaunchOptionsSync: () => ({ query: Object.assign({}, launchState.query) })
   };
 
   // 推进 frames 帧,每帧 ms 毫秒(执行所有挂起的 requestAnimationFrame 回调)
@@ -115,7 +127,7 @@ export function createFakeWx({ width = 375, height = 667, dpr = 2, record = fals
     touch('touchend', x, y);
   }
 
-  return { wx, canvas, ctx, ops, listeners, toasts, store, step, touch, tap };
+  return { wx, canvas, ctx, ops, listeners, toasts, store, step, touch, tap, shareMenuCalls, shareCalls, shareHandlers, launchState };
 }
 
 // 把模拟环境装到全局 wx 上(让 adapter 的 isWechat() 走微信分支)

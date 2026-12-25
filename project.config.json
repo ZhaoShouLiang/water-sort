@@ -1,5 +1,5 @@
 {
-  "description": "水排序微信小游戏 v1(IAA 激励视频变现)",
+  "description": "水排序微信小游戏(前期零广告口碑引流,可一键切换激励视频变现)",
   "setting": {
     "urlCheck": true,
     "es6": true,
@@ -33,10 +33,15 @@
   "simulatorPluginLibVersion": {},
   "packOptions": {
     "ignore": [
-      {
-        "type": "folder",
-        "value": ".backup"
-      }
+      { "type": "folder", "value": ".backup" },
+      { "type": "folder", "value": "tests" },
+      { "type": "folder", "value": "scripts" },
+      { "type": "folder", "value": "docs" },
+      { "type": "folder", "value": "output" },
+      { "type": "folder", "value": "web" },
+      { "type": "folder", "value": "js" },
+      { "type": "file", "value": "README.md" },
+      { "type": "file", "value": "package.json" }
     ],
     "include": []
   },

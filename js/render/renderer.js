@@ -41,6 +41,8 @@ export class Renderer {
     this.adsAvailable = true;
     this.bestMap = {}; // 各关最佳步数 {levelIndex: moves},由 app 注入
     this.starMap = {}; // 各关历史最高星级 {levelIndex: 1~3},由 app 注入
+    this.challengeSet = new Set(); // 宗师挑战精选关卡全局索引集合
+    this.challengeStats = { wins: 0 };
     this.scene = 'game'; // 'game' | 'select'
     this.deadlocked = false; // 当前局面是否已确认无解(由 app 探测注入)
     this.selectState = { chapter: 0, scrollY: 0 }; // 选关页状态
@@ -156,7 +158,10 @@ export class Renderer {
       moves: info.moves,
       minMoves: info.minMoves,
       isNewBest: !!info.isNewBest,
-      isLast: !!info.isLast
+      isLast: !!info.isLast,
+      inChallenge: !!info.inChallenge,
+      showChallenge: !!info.showChallenge,
+      inviteReady: !!info.inviteReady
     };
     this.particles.confetti(this.width);
   }
@@ -208,6 +213,7 @@ export class Renderer {
     this.drawTopBar(view);
     this.drawDock(view);
     if (this.deadlocked && !this.win && !view.won) this.drawDeadlockBanner(view);
+    else if (!this.win && !view.won && view.hintText) this.drawHintBubble(view);
     if (this.win) this.drawWinPanel();
     this.particles.draw(ctx, 'front');
   }
@@ -459,7 +465,7 @@ export class Renderer {
 
     const lift = clamp((rest.y + g.y0 - t.py) / 80, 0, 1);
     const isSel = view.selected === i;
-    const hinted = !!view.hintMove && (view.hintMove.from === i || view.hintMove.to === i);
+    const hinted = (!!view.hintMove && (view.hintMove.from === i || view.hintMove.to === i)) || view.hintSource === i;
     const tint = hinted ? 'rgba(255,181,31,0.32)' : isSel ? 'rgba(255,107,74,0.26)' : null;
     this.drawContactShadow(rest.x + g.cx, rest.y + L.th + 3, L.tw, lift, tint);
 
@@ -923,7 +929,9 @@ export class Renderer {
     ctx.textBaseline = 'middle';
 
     // 顶部小标签 LEVEL XX(加宽字距,精致排版)
-    const lvLabel = 'L E V E L  ' + String(view.levelIndex + 1).padStart(2, '0');
+    const lvLabel = view.inChallenge
+      ? '宗师挑战  ' + (view.challengePos || 1) + '/' + (view.challengeTotal || 1)
+      : 'L E V E L  ' + String(view.levelIndex + 1).padStart(2, '0');
     ctx.font = font(9.5, 'bold');
     ctx.fillStyle = 'rgba(255,107,74,0.85)';
     ctx.fillText(lvLabel, W / 2, y + 6);
@@ -1046,15 +1054,21 @@ export class Renderer {
 
     const slotW = (w - 24) / 3;
     const playing = !view.won;
-    this.dockSlot('undo', 'undo', '撤销', 'undo', x + 12 + slotW * 0, y, slotW, h, playing && view.canUndo, view.undoRemaining, view.undoRemaining <= 0,
+    const undoUnlimited = view.undoUnlimited === true;
+    this.dockSlot('undo', 'undo', '撤销', 'undo', x + 12 + slotW * 0, y, slotW, h, playing && view.canUndo,
+      undoUnlimited ? '∞' : view.undoRemaining, !undoUnlimited && view.undoRemaining <= 0,
       ['#EAF1FF', '#D5E5FF'], '#3B82F6', this.deadlocked && playing && view.canUndo);
-    this.dockSlot('hint', 'hint', '提示', 'hint', x + 12 + slotW * 1, y, slotW, h, playing, view.hintRemaining, view.hintRemaining <= 0,
-      ['#FFF5DA', '#FFE5A6'], '#D98A06');
-    this.dockSlot('add', 'addBottle', '加瓶', 'add', x + 12 + slotW * 2, y, slotW, h, playing && view.canAddBottle, 1, true,
+    const hintNeedsAd = CONFIG.ads.enabled && view.hintStage === 2 && view.hintRemaining <= 0 && this.adsAvailable;
+    this.dockSlot('hint', 'hint', '提示', 'hint', x + 12 + slotW * 1, y, slotW, h, playing,
+      view.hintRemaining, hintNeedsAd, ['#FFF5DA', '#FFE5A6'], '#D98A06', false,
+      CONFIG.ads.enabled ? 1 : view.hintCooldownRatio);
+    const freeAdd = view.addBottleFreeLeft || 0;
+    this.dockSlot('add', 'addBottle', '加瓶', 'add', x + 12 + slotW * 2, y, slotW, h,
+      playing && (freeAdd > 0 || this.adsAvailable), freeAdd, freeAdd <= 0 && this.adsAvailable,
       ['#E4F8F1', '#C6EFE1'], '#0D9488');
   }
 
-  dockSlot(id, act, label, icon, slotX, trayY, slotW, trayH, enabled, count, needsAd, gradStops, iconColor, alert) {
+  dockSlot(id, act, label, icon, slotX, trayY, slotW, trayH, enabled, count, needsAd, gradStops, iconColor, alert, progress) {
     const ctx = this.ctx;
     if (needsAd && !this.adsAvailable) enabled = false;
 
@@ -1095,6 +1109,20 @@ export class Renderer {
     ctx.stroke();
 
     drawIcon(ctx, icon, cx, by + bs / 2 + 0.5, 22, enabled ? iconColor : '#A89EB7', 2.2);
+
+    // 前期灵感回复中的细圆环进度(思路/源瓶两档不受冷却影响,按钮始终可点)
+    if (typeof progress === 'number' && progress < 0.995) {
+      ctx.beginPath();
+      ctx.arc(cx, by + bs / 2 + 0.5, bs * 0.66, 0, TAU);
+      ctx.strokeStyle = 'rgba(217,138,6,0.12)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, by + bs / 2 + 0.5, bs * 0.66, -Math.PI / 2, -Math.PI / 2 + TAU * Math.max(0.03, progress));
+      ctx.strokeStyle = '#EAB308';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+    }
 
     // 文字标签
     ctx.textAlign = 'center';
@@ -1198,14 +1226,82 @@ export class Renderer {
     }
   }
 
+  // ---- 渐进提示气泡:第 1 档讲思路,第 2 档配源瓶高亮给线索;位于 Dock 上方不遮试管 ----
+
+  drawHintBubble(view) {
+    const ctx = this.ctx;
+    const W = this.width;
+    const text = String(view.hintText || '');
+    if (!text) return;
+    const tag = view.hintStage === 1 ? '思路' : view.hintStage === 2 ? '线索' : '提示';
+    const x0 = 12;
+    const h = 32;
+    const y = this.height - this.safeBottom - 14 - 80 - 34;
+
+    ctx.save();
+    ctx.font = font(12, 'bold');
+    const tagW = 40;
+    const colorExtra = view.hintColor ? 14 : 4;
+    const maxTextW = W - x0 * 2 - 14 - tagW - 8 - colorExtra - 12;
+    let label = text;
+    if (ctx.measureText(label).width > maxTextW) {
+      while (label.length > 2 && ctx.measureText(label + '…').width > maxTextW) label = label.slice(0, -1);
+      label += '…';
+    }
+    const tw = ctx.measureText(label).width;
+    const w = Math.min(W - x0 * 2, 14 + tagW + 8 + colorExtra + tw + 14);
+    const bx = (W - w) / 2;
+
+    softShadow(ctx, bx, y, w, h, h / 2, 3, 'rgba(90,60,120,1)', 0.9);
+    roundRect(ctx, bx, y, w, h, h / 2);
+    const bg = ctx.createLinearGradient(bx, y, bx, y + h);
+    bg.addColorStop(0, '#FFFDF9');
+    bg.addColorStop(1, '#F8F1FF');
+    ctx.fillStyle = bg;
+    ctx.fill();
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = 'rgba(167,139,250,0.45)';
+    ctx.stroke();
+
+    // 左侧档位小胶囊
+    const tagX = bx + 11;
+    roundRect(ctx, tagX, y + 7, tagW, h - 14, 10);
+    ctx.fillStyle = view.hintStage === 1 ? '#EDE9FE' : '#FEF3C7';
+    ctx.fill();
+    ctx.fillStyle = view.hintStage === 1 ? '#6D28D9' : '#B45309';
+    ctx.font = font(11, 'bold');
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(tag, tagX + tagW / 2, y + h / 2 + 0.5);
+
+    let tx = tagX + tagW + 8;
+    if (view.hintColor) {
+      ctx.beginPath();
+      ctx.arc(tx + 4, y + h / 2, 4, 0, TAU);
+      ctx.fillStyle = liquidOf(view.hintColor).base;
+      ctx.fill();
+      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.stroke();
+      tx += colorExtra;
+    } else {
+      tx += colorExtra - 10;
+    }
+    ctx.textAlign = 'left';
+    ctx.fillStyle = UI.ink;
+    ctx.font = font(12, 'bold');
+    ctx.fillText(label, tx, y + h / 2 + 0.5);
+    ctx.restore();
+  }
+
   // ---- P0:死局预警横幅 ----
 
   drawDeadlockBanner(view) {
     const ctx = this.ctx;
     const W = this.width;
     const text = view.canUndo
-      ? (view.undoRemaining > 0 ? '当前局面已无解 · 建议撤销一步' : '当前局面已无解 · 可撤销或重开')
-      : '当前局面已无解 · 点右上角重开本关';
+      ? (view.undoUnlimited || view.undoRemaining > 0 ? '当前局面已无解 · 免费撤销一步试试' : '当前局面已无解 · 可撤销或重开')
+      : '当前局面已无解 · 点上方重开本关';
 
     ctx.font = font(12, 'bold');
     const tw = ctx.measureText(text).width;
@@ -1348,8 +1444,8 @@ export class Renderer {
   }
 
   selectGridGeom() {
-    const top = this.safeTop + 146;
-    const bottom = this.height - this.safeBottom - 38;
+    const top = this.safeTop + 190;
+    const bottom = this.height - this.safeBottom - 36;
     const cols = 5;
     const side = 16;
     const gap = 9;
@@ -1461,9 +1557,58 @@ export class Renderer {
       this.buttons.push({ id: 'chap' + c, act: 'selChapter', chapter: c, x: tx - 3, y: tabY - 3, w: tabW + 6, h: tabH + 6 });
     }
 
+    // 宗师挑战横幅:把已入门/高手自然引向第 3、4 章高压精选关
+    const poolSize = this.challengeSet && this.challengeSet.size ? this.challengeSet.size : CONFIG.challenge.poolSize;
+    let clearCnt = 0;
+    for (const k in this.starMap) if (this.starMap[k] > 0) clearCnt++;
+    const invReady = clearCnt >= CONFIG.challenge.inviteAfterClears;
+    const bX = side;
+    const bY = this.safeTop + 124;
+    const bW = W - side * 2;
+    const bH = 38;
+    ctx.save();
+    if (invReady) softShadow(ctx, bX, bY, bW, bH, 19, 5, 'rgba(217,119,6,1)', 1.2);
+    roundRect(ctx, bX, bY, bW, bH, 19);
+    const bgGrad = ctx.createLinearGradient(bX, bY, bX + bW, bY + bH);
+    bgGrad.addColorStop(0, invReady ? '#FFF5D6' : '#FFF8EB');
+    bgGrad.addColorStop(1, '#F3EAFF');
+    ctx.fillStyle = bgGrad;
+    ctx.fill();
+    ctx.lineWidth = invReady ? 1.6 : 1;
+    ctx.strokeStyle = invReady ? 'rgba(245,158,11,0.65)' : 'rgba(251,191,36,0.45)';
+    ctx.stroke();
+
+    crownPath(ctx, bX + 24, bY + 19, 22);
+    ctx.fillStyle = '#D97706';
+    ctx.fill();
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#7C2D12';
+    ctx.font = font(13, 'bold');
+    ctx.fillText('宗师挑战', bX + 42, bY + 14);
+    ctx.fillStyle = '#8C6D5D';
+    ctx.font = font(10);
+    const wins = (this.challengeStats && this.challengeStats.wins) || 0;
+    ctx.fillText(invReady ? `手感正佳，来试硬骨头 · ${poolSize} 局精选` : `精选 ${poolSize} 局高压关 · 已胜 ${wins} 场`, bX + 42, bY + 27);
+
+    const goW = 74;
+    const goX = bX + bW - goW - 8;
+    roundRect(ctx, goX, bY + 6, goW, 26, 13);
+    const goG = ctx.createLinearGradient(goX, bY + 6, goX + goW, bY + 6);
+    goG.addColorStop(0, '#F59E0B');
+    goG.addColorStop(1, '#D97706');
+    ctx.fillStyle = goG;
+    ctx.fill();
+    ctx.fillStyle = '#FFFFFF';
+    ctx.textAlign = 'center';
+    ctx.font = font(12, 'bold');
+    ctx.fillText('去挑战', goX + goW / 2, bY + 19.5);
+    ctx.restore();
+    this.buttons.push({ id: 'challengeEntry', act: 'challenge', x: bX, y: bY, w: bW, h: bH });
+
     // 当前章节标题与本章星数
     const ch = CHAPTERS[this.selectState.chapter];
-    const subY = this.safeTop + 131;
+    const subY = this.safeTop + 176;
     ctx.textAlign = 'left';
     ctx.fillStyle = ch.color;
     ctx.font = font(12.5, 'bold');
@@ -1516,6 +1661,14 @@ export class Renderer {
         ctx.strokeStyle = isCurrent ? UI.accent : 'rgba(255,255,255,0.95)';
         ctx.stroke();
 
+        // 宗师挑战池成员右上角一枚金色小标记
+        if (this.challengeSet && this.challengeSet.has(idx)) {
+          ctx.beginPath();
+          ctx.arc(x + gm.cardW - 8, y + 8, 3.2, 0, TAU);
+          ctx.fillStyle = '#D97706';
+          ctx.fill();
+        }
+
         // 关卡号
         ctx.fillStyle = isCurrent ? UI.accent : UI.ink;
         ctx.font = font(16, 'bold');
@@ -1567,7 +1720,7 @@ export class Renderer {
     ctx.fillRect(0, 0, W, H);
 
     const cw = Math.min(W - 40, 336);
-    const ch = 388;
+    const ch = w.showChallenge ? 432 : 388;
     const cx = W / 2;
     const cy = H / 2 - 4;
     const e = easeOutBack(clamp((w.t - 0.1) / 0.45, 0, 1));
@@ -1674,8 +1827,8 @@ export class Renderer {
     // 主按钮:下一关(珊瑚莓粉渐变 + 顶光 + 箭头)
     const bw = cw - 56;
     const bx = -bw / 2;
-    const by = cardY + 72;
-    const bh = 52;
+    const by = cardY + (w.showChallenge ? 68 : 72);
+    const bh = w.showChallenge ? 48 : 52;
     this.applyPressed('next', 0, by + bh / 2);
     ctx.save();
     softShadow(ctx, bx, by, bw, bh, 26, 5, 'rgba(240,80,110,1)', 2.1);
@@ -1690,7 +1843,7 @@ export class Renderer {
     ctx.fillStyle = 'rgba(255,255,255,0.16)';
     ctx.fill();
 
-    const nextLabel = w.isLast ? '再玩一轮' : '下一关';
+    const nextLabel = w.inChallenge ? '下一场挑战' : w.isLast ? '再玩一轮' : '下一关';
     ctx.font = font(18, 'bold');
     const nextTw = ctx.measureText(nextLabel).width;
     const groupW = nextTw + 8 + 14;
@@ -1699,30 +1852,96 @@ export class Renderer {
     drawIcon(ctx, 'arrowRight', -groupW / 2 + nextTw + 8 + 5, by + bh / 2 + 0.5, 16, '#FFFFFF', 2.6);
     ctx.restore();
 
-    // 次按钮:再玩一次(浅粉灰胶囊,带小图标)
-    const rw = 142;
-    const rh = 40;
-    const ry = by + bh + 14;
+    // 次按钮:底行固定并排「再玩一次」+「挑战好友」(自愿转发卡片,不给道具、不碰剪切板);
+    // 达到成熟度门槛时,在主按钮与底行之间放一条通栏「宗师挑战」金色邀请条。
+    const gapX = 10;
+    const rw = (bw - gapX) / 2;
+    const sw = rw;
+    const retryX = bx;
+    const shareX = bx + rw + gapX;
+    const chBarY = by + bh + 10;
+    const chBarH = 34;
+    const rh = w.showChallenge ? 38 : 40;
+    const ry = w.showChallenge ? chBarY + chBarH + 10 : by + bh + 14;
+
     ctx.save();
+    ctx.translate(retryX + rw / 2, 0);
     this.applyPressed('retry', 0, ry + rh / 2);
-    roundRect(ctx, -rw / 2, ry, rw, rh, 20);
+    ctx.translate(-(retryX + rw / 2), 0);
+    roundRect(ctx, retryX, ry, rw, rh, 20);
+    ctx.textAlign = 'center';
     ctx.fillStyle = '#F6EEF3';
     ctx.fill();
     ctx.lineWidth = 1;
     ctx.strokeStyle = '#EBDDE8';
     ctx.stroke();
-    ctx.font = font(13.5, 'bold');
+    ctx.font = font(13, 'bold');
     const retryTw = ctx.measureText('再玩一次').width;
-    const retryGroupW = 15 + 7 + retryTw;
-    drawIcon(ctx, 'restart', -retryGroupW / 2 + 7.5, ry + rh / 2, 15, '#8A788F', 2);
+    const retryGroupW = 15 + 6 + retryTw;
+    drawIcon(ctx, 'restart', retryX + rw / 2 - retryGroupW / 2 + 7.5, ry + rh / 2, 15, '#8A788F', 2);
     ctx.fillStyle = '#7B6A84';
-    ctx.fillText('再玩一次', -retryGroupW / 2 + 15 + 7 + retryTw / 2, ry + rh / 2 + 0.5);
+    ctx.fillText('再玩一次', retryX + rw / 2 - retryGroupW / 2 + 15 + 6 + retryTw / 2, ry + rh / 2 + 0.5);
     ctx.restore();
+
+    // 「挑战好友」分享按钮(柔和天蓝胶囊 + 分享网络图标)
+    ctx.save();
+    ctx.translate(shareX + sw / 2, 0);
+    this.applyPressed('share', 0, ry + rh / 2);
+    ctx.translate(-(shareX + sw / 2), 0);
+    roundRect(ctx, shareX, ry, sw, rh, 20);
+    ctx.textAlign = 'center';
+    const sg = ctx.createLinearGradient(shareX, ry, shareX, ry + rh);
+    sg.addColorStop(0, '#EBF4FF');
+    sg.addColorStop(1, '#DBEAFE');
+    ctx.fillStyle = sg;
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = '#BFDBFE';
+    ctx.stroke();
+    ctx.font = font(13, 'bold');
+    const shTw = ctx.measureText('挑战好友').width;
+    const shGroupW = 15 + 6 + shTw;
+    drawIcon(ctx, 'share', shareX + sw / 2 - shGroupW / 2 + 7.5, ry + rh / 2, 15, '#2563EB', 1.8);
+    ctx.fillStyle = '#1D4ED8';
+    ctx.fillText('挑战好友', shareX + sw / 2 - shGroupW / 2 + 15 + 6 + shTw / 2, ry + rh / 2 + 0.5);
+    ctx.restore();
+
+    let challengeBtnY = 0;
+    if (w.showChallenge) {
+      challengeBtnY = chBarY;
+      ctx.save();
+      this.applyPressed('challenge', bx + bw / 2, chBarY + chBarH / 2);
+      roundRect(ctx, bx, chBarY, bw, chBarH, 17);
+      const chg = ctx.createLinearGradient(bx, chBarY, bx + bw, chBarY);
+      chg.addColorStop(0, '#FEF3C7');
+      chg.addColorStop(1, '#FDE68A');
+      ctx.fillStyle = chg;
+      ctx.fill();
+      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = '#F59E0B';
+      ctx.stroke();
+      const label = '宗师挑战 · 40 局高手精选';
+      ctx.font = font(13, 'bold');
+      const tw = ctx.measureText(label).width;
+      const gTotal = 20 + 7 + tw;
+      const gx = -gTotal / 2;
+      crownPath(ctx, gx + 10, chBarY + chBarH / 2 + 1, 20);
+      ctx.fillStyle = '#B45309';
+      ctx.fill();
+      ctx.fillStyle = '#92400E';
+      ctx.textAlign = 'left';
+      ctx.fillText(label, gx + 27, chBarY + chBarH / 2 + 0.5);
+      ctx.restore();
+    }
 
     ctx.restore();
 
     this.buttons.push({ id: 'next', act: 'next', x: cx + bx, y: cy + by, w: bw, h: bh });
-    this.buttons.push({ id: 'retry', act: 'retry', x: cx - rw / 2, y: cy + ry, w: rw, h: rh });
+    this.buttons.push({ id: 'retry', act: 'retry', x: cx + retryX, y: cy + ry, w: rw, h: rh });
+    this.buttons.push({ id: 'share', act: 'share', x: cx + shareX, y: cy + ry, w: sw, h: rh });
+    if (w.showChallenge) {
+      this.buttons.push({ id: 'challenge', act: 'challenge', x: cx + bx, y: cy + challengeBtnY, w: bw, h: chBarH });
+    }
   }
 
   statCard(x, y, w, h, label, value, highlight) {

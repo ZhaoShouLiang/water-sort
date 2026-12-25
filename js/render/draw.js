@@ -264,6 +264,27 @@ export function drawIcon(ctx, name, cx, cy, size, color, lineW) {
     ctx.lineTo(cx - s * 0.12, cy - s * 0.25);
     ctx.closePath();
     ctx.fill();
+  } else if (name === 'share') {
+    // 三节点分享网络图标:左一点,右上下两点
+    const ax = cx - s * 0.27;
+    const ay = cy;
+    const bx1 = cx + s * 0.25;
+    const by1 = cy - s * 0.25;
+    const bx2 = cx + s * 0.25;
+    const by2 = cy + s * 0.25;
+    ctx.lineWidth = lw * 0.85;
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(bx1, by1);
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(bx2, by2);
+    ctx.stroke();
+    const r = s * 0.13;
+    for (const [px, py] of [[ax, ay], [bx1, by1], [bx2, by2]]) {
+      ctx.beginPath();
+      ctx.arc(px, py, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
   } else if (name === 'grid') {
     const r = s * 0.07;
     const d = s * 0.18;
