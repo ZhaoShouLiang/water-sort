@@ -5,3 +5,5 @@ wxbuild/
 project.private.config.json
 *.log
 .DS_Store
+.idea/
+.workbuddy/

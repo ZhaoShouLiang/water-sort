@@ -1,54 +1,55 @@
-// js/render/theme.js —— 视觉主题:液体色板与界面配色。想整体换肤,改这个文件即可。
-// 每种液体三个色阶:base(主色)/ light(受光面、液面)/ dark(暗部)。下标即颜色 id。
+// js/render/theme.js —— 视觉主题:「琉璃晨光 · Glass Atelier」。
+// 每种液体 5 个色阶:top(液面高光) / light(受光) / base(主色) / deep(暗部) / dark(最深折射边)。下标即颜色 id。
 export const LIQUIDS = [
   null,
-  { base: '#FF4D5E', light: '#FF9AA3', dark: '#D62F4A' }, // 1 红
-  { base: '#FF9F1C', light: '#FFC56E', dark: '#E07A00' }, // 2 橙
-  { base: '#FFD21F', light: '#FFEA80', dark: '#E0AE00' }, // 3 黄
-  { base: '#2ECC71', light: '#8CEBAF', dark: '#1AA356' }, // 4 绿
-  { base: '#2E9BFF', light: '#8AC6FF', dark: '#1372D6' }, // 5 蓝
-  { base: '#9B5DE5', light: '#C9AAF7', dark: '#6E3BC9' }, // 6 紫
-  { base: '#FF6BA9', light: '#FFB0D0', dark: '#E03F82' }, // 7 粉
-  { base: '#14C4B2', light: '#74E4D9', dark: '#0A958A' }, // 8 青
-  { base: '#A9764F', light: '#D2A984', dark: '#7A5234' }, // 9 棕
-  { base: '#8E9AA7', light: '#C3CBD4', dark: '#5F6B78' } // 10 灰
+  { base: '#F43F5E', top: '#FDA4B0', light: '#FF8595', deep: '#D62447', dark: '#AD1535' }, // 1 石榴红
+  { base: '#F97316', top: '#FDBA74', light: '#FFA85C', deep: '#D95A08', dark: '#B34402' }, // 2 琥珀橙
+  { base: '#F5C518', top: '#FDE68A', light: '#FFDA47', deep: '#D9A400', dark: '#B38700' }, // 3 柠檬金
+  { base: '#10B981', top: '#6EE7B7', light: '#4ADE9A', deep: '#059669', dark: '#047857' }, // 4 翡翠绿
+  { base: '#3B82F6', top: '#93C5FD', light: '#7CB4FC', deep: '#2563EB', dark: '#1D4ED8' }, // 5 矢车菊蓝
+  { base: '#8B5CF6', top: '#C4B5FD', light: '#B195FC', deep: '#7C3AED', dark: '#6D28D9' }, // 6 紫水晶
+  { base: '#EC4899', top: '#F9A8D4', light: '#F472B6', deep: '#DB2777', dark: '#BE185D' }, // 7 蔷薇粉
+  { base: '#06B6D4', top: '#67E8F9', light: '#38D4EE', deep: '#0891B2', dark: '#0E7490' }, // 8 绿松石
+  { base: '#B4683B', top: '#E2B08A', light: '#CE8B5E', deep: '#95512B', dark: '#7C3F20' }, // 9 焦糖棕
+  { base: '#8B9BB0', top: '#CBD5E1', light: '#B6C3D4', deep: '#718096', dark: '#5B687C' }  // 10 铂金灰
 ];
 
 export function liquidOf(id) {
   return LIQUIDS[id] || LIQUIDS[1];
 }
 
-// 界面配色(暖色奶油底 + 珊瑚橙主色)
+// 界面配色:奶油极光背景 + 珊瑚莓果主色 + 柔金强调
 export const UI = {
-  bgTop: '#FFF8F1',
-  bgMid: '#FFECE0',
-  bgBottom: '#FFDDE4',
-  blobA: 'rgba(255,196,160,0.50)',
-  blobB: 'rgba(205,190,255,0.32)',
+  bgTop: '#FDF9F4',
+  bgMid: '#FAEFE6',
+  bgBottom: '#F5E4EC',
+  blobA: 'rgba(255,199,160,0.46)',
+  blobB: 'rgba(198,186,255,0.34)',
 
-  ink: '#3B2A27', // 主文字
-  inkSoft: '#8C756F', // 次级文字
-  inkFaint: '#BFAEA8', // 弱化文字/禁用
+  ink: '#3D3142',
+  inkSoft: '#8B7D90',
+  inkFaint: '#B8ACBC',
 
-  accent: '#FF7A45', // 主按钮色
-  accent2: '#FF4F87', // 主按钮渐变终点
-  gold: '#FFB020', // 星级/提示
-  starOff: '#EBDFD8', // 未点亮的星
+  accent: '#FF6B4A',
+  accent2: '#F43F8E',
+  gold: '#FFB51F',
+  goldDeep: '#D98A06',
+  starOff: '#F1E7EE',
 
-  btnFill: 'rgba(255,255,255,0.90)',
-  btnShadow: 'rgba(150,90,60,0.22)',
+  btnFill: 'rgba(255,255,255,0.92)',
+  btnShadow: 'rgba(130,80,105,0.16)',
 
-  glass: 'rgba(255,255,255,0.34)', // 玻璃底色
-  glassEdge: 'rgba(255,255,255,0.95)', // 瓶口高光
-  glassLine: 'rgba(120,80,60,0.30)', // 玻璃轮廓线
+  glass: 'rgba(255,255,255,0.30)',
+  glassEdge: 'rgba(255,255,255,0.96)',
+  glassLine: 'rgba(96,78,112,0.34)',
 
-  cork: '#D59A6B', // 软木塞
-  corkDark: '#B87A4C'
+  cork: '#DDA877',
+  corkDark: '#B87B4B'
 };
 
 export const FONT_FAMILY = '-apple-system, "PingFang SC", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif';
 
-// 生成 canvas font 字串。weight 传 'bold' 或省略。
+// 生成 canvas font 字串。weight 传 'bold' 或数字(如 '600')。
 export function font(size, weight) {
   return (weight ? weight + ' ' : '') + size + 'px ' + FONT_FAMILY;
 }

@@ -18,7 +18,15 @@ function makeCtx(ops) {
       if (!fns.has(prop)) {
         fns.set(prop, (...args) => {
           if (ops) ops.push({ m: prop, a: args });
-          if (prop === 'measureText') return { width: String(args[0]).length * 7 };
+          if (prop === 'measureText') {
+            const s = String(args[0]);
+            const fontStr = String(target.font || '16px sans-serif');
+            const m = fontStr.match(/(\d+(?:\.\d+)?)px/);
+            const size = m ? parseFloat(m[1]) : 16;
+            let w = 0;
+            for (const ch of s) w += ch.charCodeAt(0) > 255 ? size : size * 0.56;
+            return { width: w };
+          }
           if (prop === 'createLinearGradient' || prop === 'createRadialGradient') {
             const g = { __g: prop, args, stops: [] };
             g.addColorStop = (offset, color) => {

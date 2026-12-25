@@ -37,10 +37,13 @@ export class GameApp {
     initSfx();
     this.renderer.muted = isMuted();
 
-    // 进度持久化
+    // 进度与最佳步数持久化
     this.progressKey = 'ws_progress';
+    this.bestKey = 'ws_best_moves';
     let saved = storage.get(this.progressKey, 0);
     if (typeof saved !== 'number' || saved < 0 || saved >= LEVELS.length) saved = 0;
+    const bestMap = storage.get(this.bestKey, {});
+    this.renderer.bestMap = bestMap && typeof bestMap === 'object' ? bestMap : {};
 
     // 输入与动画状态
     this.drag = null;
@@ -267,8 +270,15 @@ export class GameApp {
       const stats = this.game.winStats();
       this.tracker.recordClear(stats.levelIndex, stats.moves, stats.extraBottles);
       const isLast = stats.levelIndex + 1 >= LEVELS.length;
+      // 最佳步数记录
+      const prevBest = this.renderer.bestMap[stats.levelIndex];
+      const isNewBest = prevBest == null || stats.moves < prevBest;
+      if (isNewBest) {
+        this.renderer.bestMap[stats.levelIndex] = stats.moves;
+        storage.set(this.bestKey, this.renderer.bestMap);
+      }
       this.after(450, () => {
-        this.renderer.showWin({ stars: stats.stars, moves: stats.moves, minMoves: stats.minMoves, isLast });
+        this.renderer.showWin({ stars: stats.stars, moves: stats.moves, minMoves: stats.minMoves, isNewBest, isLast });
         sfx.win();
       });
     }

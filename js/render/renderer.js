@@ -1,19 +1,21 @@
-// js/render/renderer.js —— 渲染器:背景、玻璃试管、倒水/选中/拖拽/提示动画、顶栏、底栏、过关面板。
-// 所有画面都用 canvas 绘制,因此微信小游戏与浏览器共用同一套外观
-// (旧版在 web 用 DOM 弹层、微信用 toast,两端表现不一致,且微信端没有任何过关画面)。
-//
-// 约定:坐标一律是画布逻辑像素;每帧根据瓶子数量重新计算版面,瓶子位置带缓动,
-// 所以加瓶、重排时试管会自己滑到新位置。
+// js/render/renderer.js —— 渲染器「琉璃晨光 · Glass Atelier」。
+// 场景:奶油极光背景 + 斜射晨光 + 每排磨砂晶石置物架(瓶子稳稳立于架上,投影落在板面)。
+// 试管:直筒厚玻璃水晶管(中空瓶口唇环、弯月液层、水平液面、空心气泡、液体同色环境反光)。
+// 所有画面都用 canvas 基础能力绘制,微信小游戏与浏览器共用同一套外观。
 import { CONFIG } from '../config.js';
 import { cap, isDone } from '../core/state.js';
 import { createCanvas, resizeCanvas } from '../adapter.js';
 import { clamp } from '../utils.js';
 import { UI, liquidOf, font } from './theme.js';
 import { computeLayout, hitLayout } from './layout.js';
-import { TAU, lerp, easeOutCubic, easeInOutCubic, easeOutBack, roundRect, oval, starPath, tubePath, tubeGeom, drawIcon } from './draw.js';
+import {
+  TAU, lerp, easeOutCubic, easeInOutCubic, easeOutBack,
+  roundRect, oval, starPath, sparklePath, crownPath, softShadow,
+  tubePath, tubeInnerPath, tubeGeom, drawIcon
+} from './draw.js';
 import { Particles } from './effects.js';
 
-const POUR_ANGLE = (78 * Math.PI) / 180; // 倒水时试管的倾斜角
+const POUR_ANGLE = (76 * Math.PI) / 180; // 倒水时试管的倾斜角
 
 export class Renderer {
   constructor(parent, size) {
@@ -25,6 +27,7 @@ export class Renderer {
     this.safeTop = 0;
     this.safeBottom = 0;
     this.time = 0;
+    this.enterT = 0; // 关卡入场时间(试管依次弹入)
     this.tubes = []; // 每个试管的显示状态 {px,py,rot,scale,shake,pop}
     this.pour = null; // 进行中的倒水动画
     this.drag = null; // 进行中的拖拽 {idx,sx,sy,dx,dy}
@@ -33,15 +36,15 @@ export class Renderer {
     this.pressedId = null;
     this.win = null; // 过关面板状态
     this.muted = false;
-    this.adsAvailable = true; // 广告是否可用(不可用时"需看广告"的按钮置灰)
-    this.onPourEnd = null; // 倒水动画结束回调 (move)
+    this.adsAvailable = true;
+    this.bestMap = {}; // 各关最佳步数 {levelIndex: moves},由 app 注入
+    this.onPourEnd = null;
     this.grads = {}; // 渐变对象缓存
     this.resize(parent, size);
   }
 
   // ---- 生命周期 ----
 
-  // size: {width, height, safeTop, safeBottom}
   resize(parent, size) {
     size = size || {};
     this.width = size.width || 375;
@@ -59,13 +62,13 @@ export class Renderer {
     }
   }
 
-  // 切关时清空动画与粒子
   reset() {
     this.tubes = [];
     this.pour = null;
     this.drag = null;
     this.win = null;
     this.pressedId = null;
+    this.enterT = 0;
     this.particles = new Particles();
   }
 
@@ -89,7 +92,6 @@ export class Renderer {
 
   // ---- 交互反馈 ----
 
-  // 拖拽:按下即记录起点,移动时试管跟随
   beginDrag(idx, x, y) {
     this.drag = { idx, sx: x, sy: y, dx: 0, dy: 0 };
   }
@@ -104,37 +106,33 @@ export class Renderer {
     this.drag = null;
   }
 
-  // 摇晃(点了空瓶/封瓶)
   nudge(idx) {
     const t = this.tubes[idx];
     if (t) t.shake = 1;
   }
 
-  // 成瓶时弹一下 + 星点
   pop(idx, color) {
     const t = this.tubes[idx];
     if (!t || !this.layout) return;
     t.pop = 1;
     const g = tubeGeom(this.layout.tw, this.layout.th);
     const p = this.layout.positions[idx];
-    this.particles.sparkle(p.x + g.cx, p.y + 14, color ? liquidOf(color).light : UI.gold);
+    this.particles.sparkle(p.x + g.cx, p.y + 18, color ? liquidOf(color).light : UI.gold);
   }
 
-  // 播放倒水动画。move 为 GameController.tryPour 的返回值。返回动画总时长(毫秒)。
   playPour(move) {
     const A = CONFIG.anim;
     const L = this.layout;
     const g = tubeGeom(L.tw, L.th);
     const tr = L.positions[move.to];
-    // 源瓶落在目标瓶的外侧(目标在左半屏就放右边,反之放左边),避免伸出屏幕
     const side = tr.x + g.cx > this.width / 2 ? -1 : 1;
     const pourMs = A.pourBaseMs + A.perUnitMs * move.poured;
     this.drag = null;
     this.pour = {
       move,
       t: 0,
-      e: 0, // 0 = 原位,1 = 倒水位
-      q: 0, // 倒水进度 0..1
+      e: 0,
+      q: 0,
       liftMs: A.liftMs,
       pourMs,
       settleMs: A.settleMs,
@@ -145,7 +143,14 @@ export class Renderer {
   }
 
   showWin(info) {
-    this.win = { t: 0, stars: info.stars || 1, moves: info.moves, minMoves: info.minMoves, isLast: !!info.isLast };
+    this.win = {
+      t: 0,
+      stars: info.stars || 1,
+      moves: info.moves,
+      minMoves: info.minMoves,
+      isNewBest: !!info.isNewBest,
+      isLast: !!info.isLast
+    };
     this.particles.confetti(this.width);
   }
 
@@ -155,12 +160,12 @@ export class Renderer {
 
   // ---- 主绘制 ----
 
-  // view: GameController.getView()
   draw(view, dt) {
     const ctx = this.ctx;
     if (!ctx) return;
     dt = clamp(dt || 0.016, 0, 0.05);
     this.time += dt;
+    this.enterT += dt;
     const n = view.bottles.length;
     this.layout = computeLayout({ width: this.width, height: this.height, count: n, safeTop: this.safeTop });
     this.syncTubes(n);
@@ -169,6 +174,7 @@ export class Renderer {
     this.particles.update(dt);
 
     this.drawBackground();
+    this.drawShelves();
 
     // 被选中/拖拽/正在倒水的试管最后画,压在最上层
     const top = this.pour ? this.pour.move.from : this.drag ? this.drag.idx : view.selected;
@@ -177,13 +183,14 @@ export class Renderer {
     }
     if (top !== null && top !== undefined && top < n) this.drawTube(top, view);
     this.drawStream();
-    this.particles.draw(ctx);
     this.drawHintArrow(view);
+    this.particles.draw(ctx, 'back');
 
     this.buttons = [];
     this.drawTopBar(view);
     this.drawDock(view);
     if (this.win) this.drawWinPanel();
+    this.particles.draw(ctx, 'front');
   }
 
   syncTubes(n) {
@@ -192,7 +199,6 @@ export class Renderer {
     while (this.tubes.length < n) {
       const i = this.tubes.length;
       const p = L.positions[i];
-      // 新加入的试管(加瓶)直接出现在原位并弹一下
       this.tubes.push({ px: p.x + g.cx, py: p.y + g.y0, rot: 0, scale: 1, shake: 0, pop: this.tubes.length ? 1 : 0 });
     }
     this.tubes.length = n;
@@ -220,7 +226,6 @@ export class Renderer {
     if (this.win) this.win.t += dt;
   }
 
-  // 计算每个试管这一帧的目标位姿,并做缓动。位姿用"瓶口中点 + 旋转角"表示,方便绕瓶口旋转。
   updateTubes(dt, view) {
     const L = this.layout;
     const g = tubeGeom(L.tw, L.th);
@@ -237,22 +242,23 @@ export class Renderer {
 
       if (this.pour && this.pour.move.from === i) {
         const tr = L.positions[this.pour.move.to];
-        const hx = tr.x + g.cx + this.pour.side * g.tw * 0.22;
-        const hy = tr.y + 2;
+        const hx = tr.x + g.cx + this.pour.side * g.tw * 0.2;
+        const hy = tr.y - 4;
         const e = this.pour.e;
         tx = lerp(tx, hx, e);
         ty = lerp(ty, hy, e);
         rot = -this.pour.side * POUR_ANGLE * e;
-        scale = 1 + 0.04 * e;
-        k = 1; // 动画自带缓动,直接跟随
+        scale = 1 + 0.03 * e;
+        k = 1;
       } else if (this.drag && this.drag.idx === i) {
         tx += this.drag.dx;
-        ty += this.drag.dy - 30; // 提在手指上方,避免被手指挡住
+        ty += this.drag.dy - 32;
+        rot = clamp(this.drag.dx * 0.0009, -0.1, 0.1);
         scale = 1.06;
         k = kDrag;
       } else if (view.selected === i) {
-        ty -= 18 + Math.sin(this.time * 5) * 2;
-        scale = 1.03;
+        ty -= 20 + Math.sin(this.time * 5) * 2.2;
+        scale = 1.04;
       }
 
       t.px += (tx - t.px) * k;
@@ -264,7 +270,7 @@ export class Renderer {
     }
   }
 
-  // 这一帧某支试管里"显示"的液体:倒水动画期间按进度插值,其余时间直接用真实局面
+  // 这一帧某支试管里"显示"的液体:倒水动画期间按进度插值
   unitsOf(i, view) {
     const live = view.bottles[i];
     const out = { list: live, frac: 0, fracColor: 0, corked: live.length === cap && isDone(live) };
@@ -284,7 +290,7 @@ export class Renderer {
       out.list = list;
       out.frac = add - cnt;
       out.fracColor = p.move.color;
-      out.corked = false; // 正在被倒入的瓶子先不盖软木塞
+      out.corked = false;
     }
     return out;
   }
@@ -297,12 +303,34 @@ export class Renderer {
     const H = this.height;
     const gr = ctx.createLinearGradient(0, 0, 0, H);
     gr.addColorStop(0, UI.bgTop);
-    gr.addColorStop(0.55, UI.bgMid);
+    gr.addColorStop(0.52, UI.bgMid);
     gr.addColorStop(1, UI.bgBottom);
     ctx.fillStyle = gr;
     ctx.fillRect(0, 0, W, H);
-    this.drawBlob(W * 0.12, H * 0.1, W * 0.75, UI.blobA);
-    this.drawBlob(W * 0.92, H * 0.9, W * 0.8, UI.blobB);
+
+    // 缓慢漂移的极光柔光团
+    this.drawBlob(W * 0.14 + Math.sin(this.time * 0.25) * 14, H * 0.12, W * 0.78, UI.blobA);
+    this.drawBlob(W * 0.9 + Math.cos(this.time * 0.21) * 16, H * 0.84, W * 0.82, UI.blobB);
+    this.drawBlob(W * 0.85, H * 0.32, W * 0.5, 'rgba(255,236,196,0.35)');
+
+    // 左上斜射的晨光光束(极淡,营造清晨通透空气感)
+    this.drawBeam(W * 0.16, -40, W * 0.24, 0.22);
+    this.drawBeam(W * 0.34, -40, W * 0.09, 0.3);
+  }
+
+  drawBeam(x, y, w, alpha) {
+    const ctx = this.ctx;
+    const H = this.height;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(0.44);
+    const gr = ctx.createLinearGradient(0, 0, w, 0);
+    gr.addColorStop(0, 'rgba(255,255,255,0)');
+    gr.addColorStop(0.5, 'rgba(255,255,255,' + alpha + ')');
+    gr.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = gr;
+    ctx.fillRect(0, 0, w, H * 1.5);
+    ctx.restore();
   }
 
   drawBlob(cx, cy, r, color) {
@@ -314,24 +342,93 @@ export class Renderer {
     ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
   }
 
-  // ---- 试管 ----
+  // ---- 磨砂晶石置物架 ----
 
-  drawShadow(cx, y, tw, lift) {
+  drawShelves() {
     const ctx = this.ctx;
-    const rx = tw * 0.62 * (1 - lift * 0.25);
-    const gr = ctx.createRadialGradient(cx, y, 0, cx, y, rx);
-    gr.addColorStop(0, 'rgba(110,70,50,' + (0.3 * (1 - lift * 0.6)).toFixed(3) + ')');
-    gr.addColorStop(1, 'rgba(110,70,50,0)');
+    const L = this.layout;
+    const g = tubeGeom(L.tw, L.th);
+    for (let r = 0; r < L.rows; r++) {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let baseY = 0;
+      for (let i = r * L.cols; i < Math.min(this.tubes.length, (r + 1) * L.cols); i++) {
+        const p = L.positions[i];
+        minX = Math.min(minX, p.x);
+        maxX = Math.max(maxX, p.x + L.tw);
+        baseY = p.y + L.th;
+      }
+      if (minX > maxX) continue;
+      const sx = minX - 14;
+      const sw = maxX - minX + 28;
+      const sy = baseY - 1.5;
+      const sh = 12;
+
+      // 板子投在背景上的长而柔的悬浮阴影
+      ctx.save();
+      ctx.translate(sx + sw / 2, sy + sh + 11);
+      ctx.scale(1, 0.24);
+      const gr = ctx.createRadialGradient(0, 0, sw * 0.1, 0, 0, sw * 0.56);
+      gr.addColorStop(0, 'rgba(140,95,120,0.20)');
+      gr.addColorStop(1, 'rgba(140,95,120,0)');
+      ctx.fillStyle = gr;
+      ctx.beginPath();
+      ctx.arc(0, 0, sw * 0.56, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+
+      // 板身:暖白晶石渐变 + 顶部亮面 + 底部细厚度线(厚 12px,有玉石质感)
+      roundRect(ctx, sx, sy, sw, sh, 6);
+      const body = ctx.createLinearGradient(0, sy, 0, sy + sh);
+      body.addColorStop(0, '#FFFFFF');
+      body.addColorStop(0.38, '#FCF4EF');
+      body.addColorStop(0.82, '#EEDDD6');
+      body.addColorStop(1, '#E4CCC4');
+      ctx.fillStyle = body;
+      ctx.fill();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(170,125,140,0.2)';
+      ctx.stroke();
+
+      roundRect(ctx, sx + 5, sy + 1.5, sw - 10, 2.4, 1.2);
+      ctx.fillStyle = 'rgba(255,255,255,0.98)';
+      ctx.fill();
+      void g;
+    }
+  }
+
+  // 瓶子落在板面上的椭圆接触影(随高度变淡变小)
+  drawContactShadow(cx, y, tw, lift, tint) {
+    const ctx = this.ctx;
+    const rx = tw * 0.58 * (1 - lift * 0.32);
+    const alpha = 0.26 * (1 - lift * 0.62);
     ctx.save();
     ctx.translate(cx, y);
-    ctx.scale(1, 0.16);
-    ctx.translate(-cx, -y);
+    ctx.scale(1, 0.22);
+    const gr = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+    gr.addColorStop(0, 'rgba(96,62,88,' + alpha.toFixed(3) + ')');
+    gr.addColorStop(1, 'rgba(96,62,88,0)');
     ctx.fillStyle = gr;
     ctx.beginPath();
-    ctx.arc(cx, y, rx, 0, TAU);
+    ctx.arc(0, 0, rx, 0, TAU);
     ctx.fill();
+
+    // 选中 / 提示时,板面上泛起一圈对应颜色的光环
+    if (tint) {
+      const hr = rx * 1.5;
+      const hg = ctx.createRadialGradient(0, 0, 0, 0, 0, hr);
+      hg.addColorStop(0, tint);
+      hg.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.globalAlpha = 0.55 + 0.25 * Math.sin(this.time * 6);
+      ctx.fillStyle = hg;
+      ctx.beginPath();
+      ctx.arc(0, 0, hr, 0, TAU);
+      ctx.fill();
+    }
     ctx.restore();
   }
+
+  // ---- 试管 ----
 
   drawTube(i, view) {
     const ctx = this.ctx;
@@ -340,191 +437,397 @@ export class Renderer {
     const t = this.tubes[i];
     const rest = L.positions[i];
     const units = this.unitsOf(i, view);
-    const lift = clamp((rest.y + g.y0 - t.py) / 70, 0, 1);
-    this.drawShadow(rest.x + g.cx, rest.y + L.th + 8, L.tw, lift);
+
+    const lift = clamp((rest.y + g.y0 - t.py) / 80, 0, 1);
+    const isSel = view.selected === i;
+    const hinted = !!view.hintMove && (view.hintMove.from === i || view.hintMove.to === i);
+    const tint = hinted ? 'rgba(255,181,31,0.32)' : isSel ? 'rgba(255,107,74,0.26)' : null;
+    this.drawContactShadow(rest.x + g.cx, rest.y + L.th + 3, L.tw, lift, tint);
+
+    // 入场依次上浮淡入(只作用于绘制位移,不影响 t.px 命中与拖拽)
+    const enterP = clamp((this.enterT - i * 0.032) / 0.5, 0, 1);
+    const enterDy = (1 - easeOutCubic(enterP)) * 30;
 
     let px = t.px;
     let scale = t.scale;
     if (t.shake > 0) px += Math.sin(t.shake * 42) * 7 * t.shake;
     if (t.pop > 0) scale *= 1 + 0.15 * Math.sin(t.pop * Math.PI);
 
-    const hinted = !!view.hintMove && (view.hintMove.from === i || view.hintMove.to === i);
-
     ctx.save();
-    ctx.translate(px, t.py);
+    if (enterP < 1) ctx.globalAlpha = clamp(enterP * 2.4, 0, 1);
+    ctx.translate(px, t.py + enterDy);
     ctx.rotate(t.rot);
     ctx.scale(scale, scale);
     ctx.translate(-g.cx, -g.y0);
 
-    // 光晕:选中为暖白,提示为金色
-    if (i === view.selected || hinted) {
+    // 选中 / 提示:双层柔光 + 一圈亮白细描边
+    if (isSel || hinted) {
       tubePath(ctx, g);
       ctx.lineJoin = 'round';
-      ctx.lineWidth = 14;
-      ctx.strokeStyle = hinted ? 'rgba(255,176,32,0.35)' : 'rgba(255,138,84,0.35)';
+      ctx.lineWidth = 20;
+      ctx.strokeStyle = hinted ? 'rgba(255,181,31,0.10)' : 'rgba(255,107,74,0.10)';
       ctx.stroke();
-      ctx.lineWidth = 5;
-      ctx.strokeStyle = hinted ? UI.gold : 'rgba(255,255,255,0.95)';
+      ctx.lineWidth = 11;
+      ctx.strokeStyle = hinted ? 'rgba(255,181,31,0.22)' : 'rgba(255,107,74,0.22)';
+      ctx.stroke();
+      ctx.lineWidth = 2.4;
+      ctx.strokeStyle = hinted ? 'rgba(255,196,55,0.95)' : 'rgba(255,255,255,0.98)';
+      ctx.stroke();
+    } else if (units.corked) {
+      // 已成瓶:常驻一圈极淡的金色微光,一眼识别"已完成"
+      tubePath(ctx, g);
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = 'rgba(255,191,36,0.18)';
       ctx.stroke();
     }
 
-    // 玻璃底色
+    // 玻璃外底
     tubePath(ctx, g);
     ctx.fillStyle = this.cached('body|' + L.tw, function () {
       const gr = ctx.createLinearGradient(0, 0, 0, g.th);
-      gr.addColorStop(0, 'rgba(255,255,255,0.62)');
-      gr.addColorStop(0.35, 'rgba(255,255,255,0.26)');
-      gr.addColorStop(1, 'rgba(255,255,255,0.38)');
+      gr.addColorStop(0, 'rgba(255,255,255,0.56)');
+      gr.addColorStop(0.35, 'rgba(255,255,255,0.20)');
+      gr.addColorStop(1, 'rgba(255,255,255,0.32)');
       return gr;
     });
     ctx.fill();
 
-    // 液体 + 玻璃质感(都裁剪在管内)
+    // 液体裁剪在内壁路径里,严格留出玻璃壁厚与底部玻璃厚度
+    ctx.save();
+    tubeInnerPath(ctx, g);
+    ctx.clip();
+    // 玻璃内腔的冷调微阴影画在液体下方:空瓶在浅色背景上也有通透的腔体深度,不影响液色纯净
+    ctx.fillStyle = this.cached('cavity|' + g.tw + '|' + g.th, function () {
+      const gr = ctx.createLinearGradient(0, g.y0, 0, g.liqBot);
+      gr.addColorStop(0, 'rgba(116,94,136,0.14)');
+      gr.addColorStop(0.4, 'rgba(116,94,136,0.07)');
+      gr.addColorStop(1, 'rgba(116,94,136,0.03)');
+      return gr;
+    });
+    ctx.fillRect(0, 0, g.tw, g.th);
+    this.drawLiquid(g, units, i, t.rot);
+    ctx.restore();
+
+    // 玻璃明暗与高光(覆盖在液体之上,形成玻璃罩在液体外的通透感)
     ctx.save();
     tubePath(ctx, g);
     ctx.clip();
-    this.drawLiquid(g, units, i);
-    this.drawGlassShading(g);
+    this.drawGlassShading(g, units);
     ctx.restore();
 
-    // 轮廓与瓶口
+    // 外轮廓线
     tubePath(ctx, g);
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 1.4;
     ctx.strokeStyle = UI.glassLine;
     ctx.stroke();
-    oval(ctx, g.cx, g.y0, g.nw / 2 + 1.5, 3.2);
-    ctx.fillStyle = UI.glassEdge;
-    ctx.fill();
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = UI.glassLine;
-    ctx.stroke();
+
+    // 加厚中空玻璃瓶口(外唇亮环 + 内孔微暗椭圆,呈现真实玻璃壁厚度)
+    this.drawRim(g);
 
     if (units.corked) this.drawCork(g);
     ctx.restore();
   }
 
-  drawLiquid(g, u, i) {
+  drawLiquid(g, u, i, rot) {
     const ctx = this.ctx;
-    const unit = (g.liqBot - g.liqTop) / cap;
-    const x = g.wall;
-    const w = g.tw - g.wall * 2;
-    for (let k = 0; k < u.list.length; k++) {
-      const top = g.liqBot - (k + 1) * unit;
-      ctx.fillStyle = this.liquidGrad(u.list[k], g.tw);
-      ctx.fillRect(x, top, w, unit + 0.6);
-    }
     const total = u.list.length + u.frac;
-    let topColor = u.list.length ? u.list[u.list.length - 1] : 0;
+    if (total < 0.003) return;
+
+    const unit = (g.liqBot - g.liqTop) / cap;
+    const surfaceY = g.liqBot - total * unit;
+
+    // 物理细节:液面在重力下始终水平。绕当前液面反向旋转 -rot,在此坐标系里液层互相平行、液面水平,
+    // 超出管身的部分由内壁 clip 裁掉,底部圆弧形也由内壁路径精确裁出。
+    ctx.save();
+    ctx.translate(g.cx, surfaceY);
+    ctx.rotate(-(rot || 0));
+    ctx.translate(-g.cx, -surfaceY);
+
+    const x = g.cx - g.th;
+    const w = g.th * 2;
+
+    // 每层从自己的顶面一直画到深处(由内壁 clip 裁出圆底),保证任意倾斜角度下底层都贴满管底不露白
+    const deep = surfaceY + g.th * 2;
+    for (let k = 0; k < u.list.length; k++) {
+      const topY = surfaceY + (total - (k + 1)) * unit;
+      ctx.fillStyle = this.liquidGrad(u.list[k], g.tw);
+      ctx.fillRect(x, topY, w, Math.max(1, deep - topY));
+      // 层间微弯月面(浅色细弧面,让每层液体像独立的水晶层叠)
+      if (k > 0) {
+        oval(ctx, g.cx, topY + 0.8, g.th * 0.6, 2.4);
+        ctx.fillStyle = liquidOf(u.list[k]).light;
+        ctx.globalAlpha = 0.48;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+    }
+
     if (u.frac > 0.002) {
       ctx.fillStyle = this.liquidGrad(u.fracColor, g.tw);
-      ctx.fillRect(x, g.liqBot - total * unit, w, u.frac * unit + 0.6);
-      topColor = u.fracColor;
+      ctx.fillRect(x, surfaceY, w, Math.max(1, deep - surfaceY));
     }
-    if (total < 0.03) return;
 
-    // 液面:一圈浅色椭圆,表示受光的液面
-    const sy = g.liqBot - total * unit;
-    oval(ctx, g.cx, sy + 0.6, w / 2 - 0.5, 2.4);
-    ctx.fillStyle = liquidOf(topColor).light;
-    ctx.globalAlpha = 0.9;
+    // 最上层液面:有透视的椭圆液面 + 受光亮边
+    const pal = liquidOf(u.frac > 0.002 ? u.fracColor : u.list[u.list.length - 1]);
+    oval(ctx, g.cx, surfaceY + 0.8, g.th * 0.6, 2.8);
+    ctx.fillStyle = pal.top;
+    ctx.globalAlpha = 0.92;
     ctx.fill();
     ctx.globalAlpha = 1;
 
-    // 气泡:缓慢上浮的小点,让静止的画面也有生命感
-    const isPouring = this.pour && this.pour.move.from === i;
-    if (isPouring || total < 0.3) return;
-    ctx.fillStyle = 'rgba(255,255,255,0.34)';
-    for (let b = 0; b < 3; b++) {
-      const ph = this.time * 0.22 + b * 0.37 + i * 0.21;
+    // 液面上一弯高光细弧
+    ctx.beginPath();
+    ctx.arc(g.cx - g.tw * 0.06, surfaceY + 1.2, g.tw * 0.3, Math.PI * 1.12, Math.PI * 1.78);
+    ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+    ctx.lineWidth = 1.3;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    // 液体里的空心小气泡(缓慢上浮,带白边高光,静止画面也有生命力)
+    for (let b = 0; b < 4; b++) {
+      const ph = this.time * (0.2 + (b % 2) * 0.07) + b * 0.29 + i * 0.17;
       const cyc = ph % 1;
-      const by = g.liqBot - 4 - cyc * (total * unit - 10);
-      const bx = g.cx + Math.sin(ph * 7 + b * 2) * w * 0.27;
+      const span = Math.max(4, total * unit - 8);
+      const by = g.liqBot - 5 - cyc * span;
+      if (by < surfaceY + 5) continue;
+      const bx = g.cx + Math.sin(ph * 6 + b * 2) * (g.tw * 0.26);
+      const br = 1.1 + (b % 3) * 0.45;
       ctx.beginPath();
-      ctx.arc(bx, by, 1.1 + (b % 2) * 0.7, 0, TAU);
+      ctx.arc(bx, by, br, 0, TAU);
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
       ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
     }
+    ctx.restore();
   }
 
-  drawGlassShading(g) {
+  drawGlassShading(g, units) {
     const ctx = this.ctx;
-    // 圆柱明暗:左侧受光、右侧背光
+    // 圆柱体积明暗:左受光、右背光,最右边缘再透一点环境亮(玻璃厚度感)
     ctx.fillStyle = this.cached('shade|' + g.tw, function () {
       const gr = ctx.createLinearGradient(0, 0, g.tw, 0);
-      gr.addColorStop(0, 'rgba(255,255,255,0.42)');
-      gr.addColorStop(0.3, 'rgba(255,255,255,0.06)');
-      gr.addColorStop(0.62, 'rgba(255,255,255,0)');
-      gr.addColorStop(0.88, 'rgba(80,40,30,0.10)');
-      gr.addColorStop(1, 'rgba(80,40,30,0.24)');
+      gr.addColorStop(0, 'rgba(255,255,255,0.44)');
+      gr.addColorStop(0.18, 'rgba(255,255,255,0.16)');
+      gr.addColorStop(0.36, 'rgba(255,255,255,0.02)');
+      gr.addColorStop(0.68, 'rgba(80,45,75,0)');
+      gr.addColorStop(0.9, 'rgba(80,45,75,0.13)');
+      gr.addColorStop(1, 'rgba(255,255,255,0.22)');
       return gr;
     });
     ctx.fillRect(0, 0, g.tw, g.th);
-    // 左侧高光条
-    ctx.fillStyle = this.cached('hl|' + g.tw, function () {
-      const gr = ctx.createLinearGradient(0, g.ySh, 0, g.yB);
-      gr.addColorStop(0, 'rgba(255,255,255,0)');
-      gr.addColorStop(0.15, 'rgba(255,255,255,0.6)');
-      gr.addColorStop(0.8, 'rgba(255,255,255,0.28)');
+
+    // 液体透射到玻璃内壁的环境色反光(右侧一条淡淡的同色晕染)
+    const topC = units.list.length ? units.list[units.list.length - 1] : units.fracColor;
+    if (topC && (units.list.length + units.frac) > 0.2) {
+      const pal = liquidOf(topC);
+      ctx.fillStyle = this.cached('amb|' + topC + '|' + g.tw, function () {
+        const gr = ctx.createLinearGradient(g.tw * 0.78, 0, g.tw, 0);
+        gr.addColorStop(0, 'rgba(255,255,255,0)');
+        gr.addColorStop(1, pal.base);
+        return gr;
+      });
+      ctx.globalAlpha = 0.14;
+      ctx.fillRect(g.tw * 0.78, g.liqTop, g.tw * 0.22, g.liqBot - g.liqTop);
+      ctx.globalAlpha = 1;
+    }
+
+    // 左侧主高光条(宽圆角、上下渐隐)
+    ctx.fillStyle = this.cached('hl|' + g.tw + '|' + g.th, function () {
+      const gr = ctx.createLinearGradient(0, g.y0, 0, g.yB);
+      gr.addColorStop(0, 'rgba(255,255,255,0.85)');
+      gr.addColorStop(0.25, 'rgba(255,255,255,0.65)');
+      gr.addColorStop(0.82, 'rgba(255,255,255,0.25)');
       gr.addColorStop(1, 'rgba(255,255,255,0)');
       return gr;
     });
-    roundRect(ctx, g.cx - g.r * 0.62, g.ySh + 8, g.tw * 0.12, g.yB - g.ySh - g.tw * 0.55, 4);
+    roundRect(ctx, g.cx - g.r * 0.74, g.y0 + 8, Math.max(3, g.tw * 0.1), g.yB - g.y0 - g.r * 1.15, 4);
+    ctx.fill();
+
+    // 左侧第二条细高光(玻璃折射双高光,更通透)
+    roundRect(ctx, g.cx - g.r * 0.52, g.y0 + 12, 1.6, g.yB - g.y0 - g.r * 1.3, 1);
+    ctx.fillStyle = 'rgba(255,255,255,0.42)';
+    ctx.fill();
+
+    // 圆底内侧的一道弧形反光(弯玻璃底的聚光)
+    ctx.beginPath();
+    ctx.arc(g.cx, g.yB - g.r, g.r * 0.76, Math.PI * 0.24, Math.PI * 0.76);
+    ctx.strokeStyle = 'rgba(255,255,255,0.48)';
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+  }
+
+  drawRim(g) {
+    const ctx = this.ctx;
+    const rw = g.tw / 2 + 1.6;
+    // 外唇玻璃环
+    oval(ctx, g.cx, g.y0, rw, 3.5);
+    const gr = ctx.createLinearGradient(0, g.y0 - 3.5, 0, g.y0 + 3.5);
+    gr.addColorStop(0, 'rgba(255,255,255,0.98)');
+    gr.addColorStop(1, 'rgba(244,232,236,0.78)');
+    ctx.fillStyle = gr;
+    ctx.fill();
+    ctx.lineWidth = 1.1;
+    ctx.strokeStyle = 'rgba(110,88,118,0.28)';
+    ctx.stroke();
+
+    // 内孔(体现中空管口)
+    oval(ctx, g.cx, g.y0 + 0.2, rw - 3.4, 1.9);
+    ctx.fillStyle = 'rgba(122,98,128,0.16)';
     ctx.fill();
   }
 
   drawCork(g) {
     const ctx = this.ctx;
-    const w = g.nw * 0.68;
-    roundRect(ctx, g.cx - w / 2, g.y0 - 11, w, 13, 4);
-    ctx.fillStyle = UI.cork;
+    const wTop = g.tw * 0.66;
+    const wBot = g.tw * 0.58;
+    const topY = g.y0 - 10.5;
+    const botY = g.y0 + 2;
+
+    ctx.save();
+    // 软木塞锥形主体(上宽下窄,插入管口)
+    ctx.beginPath();
+    ctx.moveTo(g.cx - wTop / 2, topY + 3);
+    ctx.quadraticCurveTo(g.cx - wTop / 2, topY, g.cx - wTop / 2 + 3, topY);
+    ctx.lineTo(g.cx + wTop / 2 - 3, topY);
+    ctx.quadraticCurveTo(g.cx + wTop / 2, topY, g.cx + wTop / 2, topY + 3);
+    ctx.lineTo(g.cx + wBot / 2, botY);
+    ctx.lineTo(g.cx - wBot / 2, botY);
+    ctx.closePath();
+    const gr = ctx.createLinearGradient(g.cx - wTop / 2, 0, g.cx + wTop / 2, 0);
+    gr.addColorStop(0, '#C98B58');
+    gr.addColorStop(0.35, '#E7B98B');
+    gr.addColorStop(1, '#B97B48');
+    ctx.fillStyle = gr;
     ctx.fill();
-    roundRect(ctx, g.cx - w / 2, g.y0 - 3, w, 5, 2);
-    ctx.fillStyle = UI.corkDark;
+
+    // 顶部木塞平面
+    oval(ctx, g.cx, topY, wTop / 2, 2.8);
+    ctx.fillStyle = '#F1CFA6';
     ctx.fill();
-    roundRect(ctx, g.cx - w / 2 + 3, g.y0 - 9, 3, 7, 1.5);
-    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.lineWidth = 0.8;
+    ctx.strokeStyle = 'rgba(140,88,48,0.35)';
+    ctx.stroke();
+
+    // 软木纹理小点
+    ctx.fillStyle = 'rgba(120,70,35,0.26)';
+    oval(ctx, g.cx - wTop * 0.2, topY + 5.5, 1.2, 0.9);
     ctx.fill();
+    oval(ctx, g.cx + wTop * 0.18, topY + 8, 1.5, 1);
+    ctx.fill();
+    oval(ctx, g.cx + wTop * 0.02, topY + 3.5, 0.9, 0.8);
+    ctx.fill();
+
+    // 软木塞顶的一枚小小金圈(完成勋章感)
+    oval(ctx, g.cx, topY, wTop * 0.24, 1.1);
+    ctx.strokeStyle = 'rgba(212,152,42,0.65)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
   }
 
-  // 倒出的水流
+  // ---- 倒水水流 ----
+
   drawStream() {
     const p = this.pour;
     if (!p || p.e < 0.98 || p.q <= 0 || p.q >= 1) return;
+    const srcTube = this.tubes[p.move.from];
+    if (!srcTube) return;
     const ctx = this.ctx;
     const L = this.layout;
     const g = tubeGeom(L.tw, L.th);
     const tr = L.positions[p.move.to];
-    const x = tr.x + g.cx + p.side * g.tw * 0.14;
-    const y0 = tr.y + 3;
+
+    // 精确取源瓶"较低一侧瓶唇"的当前世界坐标(随试管旋转实时计算)
+    const lipDx = (p.side > 0 ? -1 : 1) * (g.tw * 0.46);
+    const sx = srcTube.px + lipDx * srcTube.scale * Math.cos(srcTube.rot);
+    const sy = srcTube.py + lipDx * srcTube.scale * Math.sin(srcTube.rot);
+
+    // 落入目标瓶的终点:随目标瓶液面上涨而抬高
     const unit = (g.liqBot - g.liqTop) / cap;
-    const y1 = tr.y + g.liqBot - (p.move.toBefore.length + p.move.poured * p.q) * unit + 1;
-    if (!(y1 > y0 + 2)) return; // 用 !(...) 而不是 <=,NaN 也一并挡住
+    const tx = tr.x + g.cx - p.side * g.tw * 0.08;
+    const ty = tr.y + g.liqBot - (p.move.toBefore.length + p.move.poured * p.q) * unit + 1;
+    if (!(ty > sy + 4) || !Number.isFinite(sx) || !Number.isFinite(sy)) return;
+
     const pal = liquidOf(p.move.color);
+    const fade = clamp(Math.min(p.q * 12, (1 - p.q) * 12), 0, 1); // 起止瞬间水柱渐粗渐细
+    const lw = Math.max(2.5, g.tw * 0.115) * (0.75 + 0.25 * fade) * (0.94 + 0.06 * Math.sin(this.time * 36));
+
     ctx.save();
     ctx.lineCap = 'round';
-    ctx.strokeStyle = pal.base;
-    ctx.lineWidth = Math.max(4, g.tw * 0.1);
-    ctx.beginPath();
-    ctx.moveTo(x, y0);
-    ctx.lineTo(x, y1);
-    ctx.stroke();
+    const cpx = lerp(sx, tx, 0.18);
+    const cpy = lerp(sy, ty, 0.42);
+
+    // 1. 水柱柔光外晕
+    ctx.globalAlpha = 0.2 * fade;
     ctx.strokeStyle = pal.light;
-    ctx.globalAlpha = 0.75;
-    ctx.lineWidth = 2;
+    ctx.lineWidth = lw + 5;
     ctx.beginPath();
-    ctx.moveTo(x - 1.3, y0);
-    ctx.lineTo(x - 1.3, y1);
+    ctx.moveTo(sx, sy);
+    ctx.quadraticCurveTo(cpx, cpy, tx, ty);
     ctx.stroke();
-    // 落水处的小水花
-    ctx.globalAlpha = 0.8;
-    ctx.fillStyle = pal.light;
+
+    // 2. 水柱主体(深色细边勾勒体积)
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = pal.deep || pal.base;
+    ctx.lineWidth = lw + 1.4;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.quadraticCurveTo(cpx, cpy, tx, ty);
+    ctx.stroke();
+
+    // 3. 主色内芯
+    ctx.strokeStyle = pal.base;
+    ctx.lineWidth = lw - 1.4;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.quadraticCurveTo(cpx, cpy, tx, ty);
+    ctx.stroke();
+
+    // 4. 高光细流(偏一侧,带水的流动感)
+    ctx.globalAlpha = 0.78;
+    ctx.strokeStyle = pal.top || pal.light;
+    ctx.lineWidth = Math.max(1.4, lw * 0.26);
+    ctx.beginPath();
+    ctx.moveTo(sx - lw * 0.16, sy);
+    ctx.quadraticCurveTo(cpx - lw * 0.16, cpy, tx - lw * 0.14, ty);
+    ctx.stroke();
+
+    // 瓶唇衔接处的小水珠
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = pal.base;
+    oval(ctx, sx, sy, lw * 0.56, lw * 0.48);
+    ctx.fill();
+
+    // 落水处:两层扩散涟漪环
+    for (let k = 0; k < 2; k++) {
+      const ph = (this.time * 2.8 + k * 0.5) % 1;
+      ctx.globalAlpha = (1 - ph) * 0.65;
+      oval(ctx, tx, ty, 3 + ph * (g.tw * 0.36), 1.2 + ph * 3.4);
+      ctx.strokeStyle = pal.light;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    }
+
+    // 落水处弹起的 3 颗小水珠(周期抛物线,无需状态)
     for (let k = 0; k < 3; k++) {
-      oval(ctx, x + Math.sin(this.time * 22 + k * 2.1) * 6, y1 - 1, 3.2, 1.2);
+      const ph = (this.time * 2.6 + k / 3) % 1;
+      const dir = k % 2 === 0 ? 1 : -1;
+      const bx = tx + dir * (4 + ph * (9 + k * 3));
+      const by = ty - Math.sin(ph * Math.PI) * (11 + k * 2.5);
+      ctx.globalAlpha = (1 - ph) * 0.85;
+      ctx.fillStyle = pal.light;
+      ctx.beginPath();
+      ctx.arc(bx, by, Math.max(0.6, 2.1 * (1 - ph * 0.55)), 0, TAU);
       ctx.fill();
     }
     ctx.restore();
   }
 
-  // 提示箭头:从源瓶顶划一道弧线指向目标瓶
+  // ---- 提示:流动的星光轨迹 ----
+
   drawHintArrow(view) {
     const h = view.hintMove;
     if (!h) return;
@@ -535,33 +838,50 @@ export class Renderer {
     const b = L.positions[h.to];
     if (!a || !b) return;
     const x1 = a.x + g.cx;
-    const y1 = a.y - 16;
+    const y1 = a.y - 18;
     const x2 = b.x + g.cx;
-    const y2 = b.y - 16;
+    const y2 = b.y - 18;
     const mx = (x1 + x2) / 2;
-    const my = Math.min(y1, y2) - 46;
+    const my = Math.min(y1, y2) - 48;
+
     ctx.save();
-    ctx.globalAlpha = 0.65 + 0.35 * Math.sin(this.time * 6);
+    // 柔底弧线
+    ctx.globalAlpha = 0.22;
     ctx.strokeStyle = UI.gold;
-    ctx.lineWidth = 3.5;
+    ctx.lineWidth = 3;
     ctx.lineCap = 'round';
-    ctx.setLineDash([8, 7]);
-    ctx.lineDashOffset = -this.time * 40;
     ctx.beginPath();
     ctx.moveTo(x1, y1);
     ctx.quadraticCurveTo(mx, my, x2, y2);
     ctx.stroke();
-    ctx.setLineDash([]);
+
+    // 沿贝塞尔曲线追逐的星光小点(头亮尾暗)
+    const N = 18;
+    for (let k = 0; k < N; k++) {
+      const u = ((k / N + this.time * 0.65) % 1);
+      const iu = 1 - u;
+      const px = iu * iu * x1 + 2 * iu * u * mx + u * u * x2;
+      const py = iu * iu * y1 + 2 * iu * u * my + u * u * y2;
+      const r = 1.3 + u * 2.4;
+      ctx.globalAlpha = 0.2 + u * 0.8;
+      ctx.fillStyle = u > 0.85 ? '#FFE58A' : UI.gold;
+      ctx.beginPath();
+      ctx.arc(px, py, r, 0, TAU);
+      ctx.fill();
+    }
+
+    // 终点小三角箭头(沿切线方向)
     const tx = x2 - mx;
     const ty = y2 - my;
     const len = Math.sqrt(tx * tx + ty * ty) || 1;
     const ux = tx / len;
     const uy = ty / len;
+    ctx.globalAlpha = 0.95;
     ctx.fillStyle = UI.gold;
     ctx.beginPath();
-    ctx.moveTo(x2, y2);
-    ctx.lineTo(x2 - ux * 13 - uy * 6, y2 - uy * 13 + ux * 6);
-    ctx.lineTo(x2 - ux * 13 + uy * 6, y2 - uy * 13 - ux * 6);
+    ctx.moveTo(x2 + ux * 3, y2 + uy * 3);
+    ctx.lineTo(x2 - ux * 12 - uy * 7, y2 - uy * 12 + ux * 7);
+    ctx.quadraticCurveTo(x2 - ux * 9, y2 - uy * 9, x2 - ux * 12 + uy * 7, y2 - uy * 12 - ux * 7);
     ctx.closePath();
     ctx.fill();
     ctx.restore();
@@ -572,38 +892,82 @@ export class Renderer {
   drawTopBar(view) {
     const ctx = this.ctx;
     const W = this.width;
-    const y = this.safeTop + 20;
-    const S = 40;
-    this.roundButton('restart', 'restart', 16, y, S, 'restart');
-    this.roundButton('sound', 'sound', W - 16 - S, y, S, this.muted ? 'soundOff' : 'soundOn');
+    const y = this.safeTop + 16;
+    const S = 42;
+    this.roundButton('restart', 'restart', 16, y + 4, S, 'restart');
+    this.roundButton('sound', 'sound', W - 16 - S, y + 4, S, this.muted ? 'soundOff' : 'soundOn');
 
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+
+    // 顶部小标签 LEVEL XX(加宽字距,精致排版)
+    const lvLabel = 'L E V E L  ' + String(view.levelIndex + 1).padStart(2, '0');
+    ctx.font = font(10, 'bold');
+    ctx.fillStyle = 'rgba(255,107,74,0.85)';
+    ctx.fillText(lvLabel, W / 2, y + 6);
+
+    // 主标题
     ctx.fillStyle = UI.ink;
     ctx.font = font(22, 'bold');
-    ctx.fillText('第 ' + (view.levelIndex + 1) + ' 关', W / 2, y + 17);
+    ctx.fillText('第 ' + (view.levelIndex + 1) + ' 关', W / 2, y + 25);
 
-    // 步数胶囊
+    // 步数 + 最佳/目标 胶囊
     const label = '步数';
     const num = String(view.moves);
-    ctx.font = font(13);
+    const best = this.bestMap[view.levelIndex];
+    const subLabel = best != null ? '最佳' : '目标';
+    const subNum = String(best != null ? best : (view.level && view.level.minMoves) || num);
+
+    ctx.font = font(11.5);
     const lw = ctx.measureText(label).width;
-    ctx.font = font(15, 'bold');
+    const l2w = ctx.measureText(subLabel).width;
+    ctx.font = font(14, 'bold');
     const nw = ctx.measureText(num).width;
-    const pw = lw + nw + 26;
+    ctx.font = font(12.5, 'bold');
+    const sw = ctx.measureText(subNum).width;
+
     const ph = 26;
+    const padL = 20;
+    const gap1 = 6;
+    const segGap = 10;
+    const gap2 = 6;
+    const pw = padL + 6 + lw + gap1 + nw + segGap + 1 + segGap + l2w + gap2 + sw + 14;
     const px = W / 2 - pw / 2;
-    const py = y + 36;
+    const py = y + 41;
+
+    softShadow(ctx, px, py, pw, ph, 13, 1, 'rgba(130,85,110,1)', 0.45);
     roundRect(ctx, px, py, pw, ph, 13);
-    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.fillStyle = 'rgba(255,255,255,0.84)';
     ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+    ctx.stroke();
+
+    // 小珊瑚圆点装饰
+    ctx.beginPath();
+    ctx.arc(px + padL - 3, py + ph / 2, 3, 0, TAU);
+    ctx.fillStyle = UI.accent;
+    ctx.fill();
+
     ctx.textAlign = 'left';
     ctx.fillStyle = UI.inkSoft;
-    ctx.font = font(13);
-    ctx.fillText(label, px + 13, py + ph / 2 + 0.5);
+    ctx.font = font(11.5);
+    ctx.fillText(label, px + padL + 6, py + ph / 2 + 0.5);
     ctx.fillStyle = UI.ink;
-    ctx.font = font(15, 'bold');
-    ctx.fillText(num, px + 18 + lw, py + ph / 2 + 0.5);
+    ctx.font = font(14, 'bold');
+    ctx.fillText(num, px + padL + 6 + lw + gap1, py + ph / 2 + 0.5);
+
+    // 分隔竖线
+    const divX = px + padL + 6 + lw + gap1 + nw + segGap;
+    ctx.fillStyle = 'rgba(150,120,145,0.22)';
+    ctx.fillRect(divX, py + 7, 1, ph - 14);
+
+    ctx.fillStyle = UI.inkSoft;
+    ctx.font = font(11.5);
+    ctx.fillText(subLabel, divX + 1 + segGap, py + ph / 2 + 0.5);
+    ctx.fillStyle = best != null ? '#D98A06' : '#9A8698';
+    ctx.font = font(12.5, 'bold');
+    ctx.fillText(subNum, divX + 1 + segGap + l2w + gap2, py + ph / 2 + 0.5);
     ctx.textAlign = 'center';
   }
 
@@ -611,89 +975,141 @@ export class Renderer {
     const ctx = this.ctx;
     ctx.save();
     this.applyPressed(id, x + s / 2, y + s / 2);
-    ctx.shadowColor = UI.btnShadow;
-    ctx.shadowBlur = 12;
-    ctx.shadowOffsetY = 4;
-    ctx.fillStyle = UI.btnFill;
+    // 奶油立体圆钮:假阴影 + 底部微厚度边 + 奶油白渐变主体
+    softShadow(ctx, x, y, s, s, s / 2, 2, 'rgba(120,75,105,1)', 0.85);
+    ctx.beginPath();
+    ctx.arc(x + s / 2, y + s / 2 + 2.5, s / 2, 0, TAU);
+    ctx.fillStyle = 'rgba(216,194,206,0.85)';
+    ctx.fill();
+
     ctx.beginPath();
     ctx.arc(x + s / 2, y + s / 2, s / 2, 0, TAU);
+    const gr = ctx.createLinearGradient(0, y, 0, y + s);
+    gr.addColorStop(0, '#FFFFFF');
+    gr.addColorStop(1, '#FCF5F0');
+    ctx.fillStyle = gr;
     ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.shadowOffsetY = 0;
-    drawIcon(ctx, icon, x + s / 2, y + s / 2, 22, UI.ink, 2.2);
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+    ctx.stroke();
+
+    drawIcon(ctx, icon, x + s / 2, y + s / 2 + 0.5, 21, '#5B4A63', 2.3);
     ctx.restore();
-    this.buttons.push({ id, act, x, y, w: s, h: s });
+    this.buttons.push({ id, act, x: x - 4, y: y - 4, w: s + 8, h: s + 8 });
   }
 
-  // ---- 底栏 ----
+  // ---- 底栏(一整块悬浮式毛玻璃托盘 + 三个粉彩底座按钮) ----
 
   drawDock(view) {
+    const ctx = this.ctx;
     const W = this.width;
     const H = this.height;
-    const h = 54;
-    const gap = 10;
-    const side = 16;
-    const bw = (W - side * 2 - gap * 2) / 3;
-    const y = H - this.safeBottom - 18 - h;
+    const x = 12;
+    const w = W - 24;
+    const h = 80;
+    const y = H - this.safeBottom - 14 - h;
+    const r = 26;
+
+    // 托盘假阴影与主体
+    softShadow(ctx, x, y, w, h, r, 5, 'rgba(116,70,96,1)', 1.25);
+    roundRect(ctx, x, y, w, h, r);
+    const tg = ctx.createLinearGradient(0, y, 0, y + h);
+    tg.addColorStop(0, 'rgba(255,255,255,0.94)');
+    tg.addColorStop(1, 'rgba(255,249,245,0.90)');
+    ctx.fillStyle = tg;
+    ctx.fill();
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = 'rgba(255,255,255,0.98)';
+    ctx.stroke();
+
+    const slotW = (w - 24) / 3;
     const playing = !view.won;
-    // 免费额度用完后需要看广告;加瓶始终需要看广告
-    this.dockButton('undo', 'undo', '撤销', 'undo', side, y, bw, h, playing && view.canUndo, view.undoRemaining, view.undoRemaining <= 0);
-    this.dockButton('hint', 'hint', '提示', 'hint', side + bw + gap, y, bw, h, playing, view.hintRemaining, view.hintRemaining <= 0);
-    this.dockButton('add', 'addBottle', '加瓶', 'add', side + (bw + gap) * 2, y, bw, h, playing && view.canAddBottle, 1, true);
+    this.dockSlot('undo', 'undo', '撤销', 'undo', x + 12 + slotW * 0, y, slotW, h, playing && view.canUndo, view.undoRemaining, view.undoRemaining <= 0,
+      ['#EAF1FF', '#D5E5FF'], '#3B82F6');
+    this.dockSlot('hint', 'hint', '提示', 'hint', x + 12 + slotW * 1, y, slotW, h, playing, view.hintRemaining, view.hintRemaining <= 0,
+      ['#FFF5DA', '#FFE5A6'], '#D98A06');
+    this.dockSlot('add', 'addBottle', '加瓶', 'add', x + 12 + slotW * 2, y, slotW, h, playing && view.canAddBottle, 1, true,
+      ['#E4F8F1', '#C6EFE1'], '#0D9488');
   }
 
-  // enabled: 是否可点;count: 剩余免费次数;needsAd: 本次是否需要看广告
-  dockButton(id, act, label, icon, x, y, w, h, enabled, count, needsAd) {
+  dockSlot(id, act, label, icon, slotX, trayY, slotW, trayH, enabled, count, needsAd, gradStops, iconColor) {
     const ctx = this.ctx;
     if (needsAd && !this.adsAvailable) enabled = false;
+
+    const cx = slotX + slotW / 2;
+    const bs = 38; // 图标底座尺寸
+    const bx = cx - bs / 2;
+    const by = trayY + 10;
+
     ctx.save();
-    if (!enabled) ctx.globalAlpha = 0.45;
-    this.applyPressed(id, x + w / 2, y + h / 2);
-    ctx.shadowColor = UI.btnShadow;
-    ctx.shadowBlur = 14;
-    ctx.shadowOffsetY = 5;
-    roundRect(ctx, x, y, w, h, 18);
-    ctx.fillStyle = UI.btnFill;
-    ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.shadowOffsetY = 0;
+    this.applyPressed(id, cx, by + bs / 2);
 
-    const cy = y + h / 2;
-    ctx.font = font(15, 'bold');
-    const tw = ctx.measureText(label).width;
-    const left = x + w / 2 - (22 + 6 + tw) / 2;
-    drawIcon(ctx, icon, left + 11, cy, 22, UI.ink, 2.4);
-    ctx.fillStyle = UI.ink;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(label, left + 28, cy + 0.5);
-    ctx.textAlign = 'center';
-
+    // 图标底座 squircle(禁用态用干净浅灰,不用整体降透明度)
+    roundRect(ctx, bx, by, bs, bs, 13);
+    const g = ctx.createLinearGradient(bx, by, bx, by + bs);
     if (enabled) {
-      const bx = x + w - 8;
-      const by = y + 5;
-      ctx.beginPath();
-      ctx.arc(bx, by, 9, 0, TAU);
-      ctx.fillStyle = needsAd ? UI.gold : UI.accent;
-      ctx.fill();
+      g.addColorStop(0, gradStops[0]);
+      g.addColorStop(1, gradStops[1]);
+    } else {
+      g.addColorStop(0, '#F2EFF6');
+      g.addColorStop(1, '#E7E2EF');
+    }
+    ctx.fillStyle = g;
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = enabled ? 'rgba(255,255,255,0.85)' : 'rgba(226,219,234,0.9)';
+    ctx.stroke();
+
+    drawIcon(ctx, icon, cx, by + bs / 2 + 0.5, 22, enabled ? iconColor : '#A89EB7', 2.2);
+
+    // 文字标签
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = font(11.5, 'bold');
+    ctx.fillStyle = enabled ? '#4A3D52' : '#A59AAE';
+    ctx.fillText(label, cx, trayY + 64);
+
+    // 右上角小角标:免费次数数字 或 视频奖励小徽章
+    if (enabled) {
       if (needsAd) {
-        drawIcon(ctx, 'play', bx + 0.5, by, 12, '#fff');
+        const aw = 21;
+        const ah = 16;
+        const ax = bx + bs - aw + 4;
+        const ay = by - 3;
+        roundRect(ctx, ax, ay, aw, ah, 8);
+        const ag = ctx.createLinearGradient(ax, ay, ax + aw, ay);
+        ag.addColorStop(0, '#FFC93C');
+        ag.addColorStop(1, '#FF9F1C');
+        ctx.fillStyle = ag;
+        ctx.fill();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.stroke();
+        drawIcon(ctx, 'play', ax + aw / 2 - 1.5, ay + ah / 2 + 0.3, 11, '#FFFFFF', 1);
       } else {
-        ctx.fillStyle = '#fff';
-        ctx.font = font(11, 'bold');
-        ctx.fillText(String(count), bx, by + 0.5);
+        const nx = bx + bs - 1;
+        const ny = by + 1;
+        ctx.beginPath();
+        ctx.arc(nx, ny, 9.5, 0, TAU);
+        ctx.fillStyle = UI.accent;
+        ctx.fill();
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.stroke();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = font(10.5, 'bold');
+        ctx.fillText(String(count), nx, ny + 0.5);
       }
     }
     ctx.restore();
-    this.buttons.push({ id, act, x, y, w, h });
+    this.buttons.push({ id, act, x: slotX + 2, y: trayY + 4, w: slotW - 4, h: trayH - 8 });
   }
 
-  // 按下时按钮缩小一点(以 cx,cy 为中心)
   applyPressed(id, cx, cy) {
     const ctx = this.ctx;
     if (this.pressedId !== id) return;
     ctx.translate(cx, cy);
-    ctx.scale(0.92, 0.92);
+    ctx.scale(0.93, 0.93);
     ctx.translate(-cx, -cy);
   }
 
@@ -705,80 +1121,239 @@ export class Renderer {
     const W = this.width;
     const H = this.height;
     const fade = easeOutCubic(w.t / 0.3);
-    ctx.fillStyle = 'rgba(50,30,25,' + (0.5 * fade).toFixed(3) + ')';
+    ctx.fillStyle = 'rgba(44,28,52,' + (0.46 * fade).toFixed(3) + ')';
     ctx.fillRect(0, 0, W, H);
 
-    const cw = Math.min(W - 44, 340);
-    const ch = 318;
+    const cw = Math.min(W - 40, 336);
+    const ch = 388;
     const cx = W / 2;
-    const cy = H / 2 - 6;
+    const cy = H / 2 - 4;
     const e = easeOutBack(clamp((w.t - 0.1) / 0.45, 0, 1));
 
     ctx.save();
-    ctx.translate(cx, cy + (1 - e) * 50);
-    ctx.scale(e, e);
-    ctx.shadowColor = 'rgba(60,30,20,0.30)';
-    ctx.shadowBlur = 40;
-    ctx.shadowOffsetY = 16;
-    roundRect(ctx, -cw / 2, -ch / 2, cw, ch, 28);
-    ctx.fillStyle = '#fff';
+    ctx.translate(cx, cy + (1 - e) * 56);
+    ctx.scale(Math.max(0.01, e), Math.max(0.01, e));
+
+    // 卡片柔和投影 + 奶油微渐变主体
+    softShadow(ctx, -cw / 2, -ch / 2, cw, ch, 32, 14, 'rgba(30,15,35,1)', 2.2);
+    roundRect(ctx, -cw / 2, -ch / 2, cw, ch, 32);
+    const cardG = ctx.createLinearGradient(0, -ch / 2, 0, ch / 2);
+    cardG.addColorStop(0, '#FFFFFF');
+    cardG.addColorStop(1, '#FFF6EE');
+    ctx.fillStyle = cardG;
     ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.shadowOffsetY = 0;
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+    ctx.stroke();
+
+    // 卡片顶部暖金光环光晕
+    this.drawBlob(0, -ch / 2 + 76, 125, 'rgba(255,206,84,0.30)');
+
+    // 顶部探出的皇冠徽章
+    this.drawCrownBadge(0, -ch / 2, w.t);
 
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = UI.ink;
-    ctx.font = font(26, 'bold');
-    const title = w.isLast ? '全部通关!' : w.stars === 3 ? '完美!' : w.stars === 2 ? '太棒了!' : '过关!';
-    ctx.fillText(title, 0, -ch / 2 + 50);
+    ctx.font = font(25, 'bold');
+    const title = w.isLast ? '全部通关!' : w.stars === 3 ? '完美通关' : w.stars === 2 ? '太棒了!' : '顺利过关';
+    ctx.fillText(title, 0, -ch / 2 + 56);
 
-    // 星星:从左到右依次弹出
-    const starY = -ch / 2 + 112;
+    ctx.font = font(12);
+    ctx.fillStyle = UI.inkSoft;
+    ctx.fillText(w.isNewBest ? '★ 刷新最佳纪录 ★' : '干得漂亮,每一滴都恰到好处', 0, -ch / 2 + 81);
+
+    // 三颗星拱形排列:底座星常显,金星依次弹出点亮
+    const baseStarY = -ch / 2 + 136;
     for (let i = 0; i < 3; i++) {
-      const s = easeOutBack(clamp((w.t - 0.25 - i * 0.12) / 0.4, 0, 1));
-      if (s <= 0.01) continue;
-      const r = (i === 1 ? 30 : 24) * s;
-      const sx = (i - 1) * 72;
-      starPath(ctx, sx, starY, r);
-      ctx.fillStyle = i < w.stars ? UI.gold : UI.starOff;
+      const sx = (i - 1) * 70;
+      const sy = baseStarY - (i === 1 ? 11 : 0);
+      const r = i === 1 ? 28 : 22.5;
+
+      // 底座星
+      starPath(ctx, sx, sy, r, 0.52);
+      ctx.fillStyle = UI.starOff;
       ctx.fill();
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = '#FFFFFF';
       ctx.stroke();
+
+      // 点亮动画
+      const s = easeOutBack(clamp((w.t - 0.28 - i * 0.14) / 0.42, 0, 1));
+      if (s <= 0.01) continue;
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.scale(s, s);
+      starPath(ctx, 0, 0, r, 0.52);
+      const sg = ctx.createLinearGradient(0, -r, 0, r);
+      sg.addColorStop(0, '#FFF3B0');
+      sg.addColorStop(0.45, '#FFC82E');
+      sg.addColorStop(1, '#F59E0B');
+      ctx.fillStyle = sg;
+      ctx.fill();
+      ctx.lineWidth = 2.2;
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.stroke();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(190,110,10,0.35)';
+      ctx.stroke();
+
+      // 星星左上高光小弧
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.66, Math.PI * 1.1, Math.PI * 1.55);
+      ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+      ctx.lineWidth = 2;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+      ctx.restore();
+
+      // 刚点亮瞬间的四芒星闪光
+      const flashT = (w.t - (0.42 + i * 0.14)) / 0.45;
+      if (flashT > 0 && flashT < 1) {
+        ctx.save();
+        ctx.translate(sx + r * 0.6, sy - r * 0.65);
+        ctx.rotate(flashT * 0.9);
+        ctx.globalAlpha = Math.sin(flashT * Math.PI);
+        sparklePath(ctx, 0, 0, 12 * (0.6 + 0.6 * flashT), 0.22);
+        ctx.fillStyle = '#FFD66B';
+        ctx.fill();
+        ctx.restore();
+      }
     }
 
-    ctx.fillStyle = UI.inkSoft;
-    ctx.font = font(14);
-    ctx.fillText('步数 ' + w.moves + '  ·  最少 ' + w.minMoves + ' 步', 0, 22);
+    // 数据双卡:本局步数 / 最少步数
+    const gap = 10;
+    const cardW = (cw - 56 - gap) / 2;
+    const cardH = 56;
+    const cardY = -ch / 2 + 192;
+    this.statCard(-cardW - gap / 2, cardY, cardW, cardH, '本局步数', w.moves, w.moves <= (w.minMoves || 1));
+    this.statCard(gap / 2, cardY, cardW, cardH, '最少步数', w.minMoves || w.moves, false);
 
+    // 主按钮:下一关(珊瑚莓粉渐变 + 顶光 + 箭头)
     const bw = cw - 56;
     const bx = -bw / 2;
-    const by = 50;
-    this.applyPressed('next', 0, by + 26);
-    ctx.shadowColor = 'rgba(255,122,69,0.4)';
-    ctx.shadowBlur = 18;
-    ctx.shadowOffsetY = 8;
-    roundRect(ctx, bx, by, bw, 52, 26);
+    const by = cardY + 72;
+    const bh = 52;
+    this.applyPressed('next', 0, by + bh / 2);
+    ctx.save();
+    softShadow(ctx, bx, by, bw, bh, 26, 5, 'rgba(240,80,110,1)', 2.1);
+    roundRect(ctx, bx, by, bw, bh, 26);
     const gr = ctx.createLinearGradient(bx, 0, bx + bw, 0);
     gr.addColorStop(0, UI.accent);
     gr.addColorStop(1, UI.accent2);
     ctx.fillStyle = gr;
     ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.shadowOffsetY = 0;
-    ctx.fillStyle = '#fff';
-    ctx.font = font(18, 'bold');
-    ctx.fillText(w.isLast ? '重新开始' : '下一关', 0, by + 26.5);
+    // 按钮内部上方柔光条
+    roundRect(ctx, bx + 12, by + 4, bw - 24, bh * 0.42, 18);
+    ctx.fillStyle = 'rgba(255,255,255,0.16)';
+    ctx.fill();
 
-    ctx.fillStyle = UI.inkSoft;
-    ctx.font = font(14);
-    ctx.fillText('再玩一次', 0, by + 88);
+    const nextLabel = w.isLast ? '再玩一轮' : '下一关';
+    ctx.font = font(18, 'bold');
+    const nextTw = ctx.measureText(nextLabel).width;
+    const groupW = nextTw + 8 + 14;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillText(nextLabel, -groupW / 2 + nextTw / 2, by + bh / 2 + 0.5);
+    drawIcon(ctx, 'arrowRight', -groupW / 2 + nextTw + 8 + 5, by + bh / 2 + 0.5, 16, '#FFFFFF', 2.6);
     ctx.restore();
 
-    // 命中区域按面板完全展开时的位置登记
-    this.buttons.push({ id: 'next', act: 'next', x: cx + bx, y: cy + by, w: bw, h: 52 });
-    this.buttons.push({ id: 'retry', act: 'retry', x: cx - 60, y: cy + by + 66, w: 120, h: 44 });
+    // 次按钮:再玩一次(浅粉灰胶囊,带小图标)
+    const rw = 142;
+    const rh = 40;
+    const ry = by + bh + 14;
+    ctx.save();
+    this.applyPressed('retry', 0, ry + rh / 2);
+    roundRect(ctx, -rw / 2, ry, rw, rh, 20);
+    ctx.fillStyle = '#F6EEF3';
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = '#EBDDE8';
+    ctx.stroke();
+    ctx.font = font(13.5, 'bold');
+    const retryTw = ctx.measureText('再玩一次').width;
+    const retryGroupW = 15 + 7 + retryTw;
+    drawIcon(ctx, 'restart', -retryGroupW / 2 + 7.5, ry + rh / 2, 15, '#8A788F', 2);
+    ctx.fillStyle = '#7B6A84';
+    ctx.fillText('再玩一次', -retryGroupW / 2 + 15 + 7 + retryTw / 2, ry + rh / 2 + 0.5);
+    ctx.restore();
+
+    ctx.restore();
+
+    this.buttons.push({ id: 'next', act: 'next', x: cx + bx, y: cy + by, w: bw, h: bh });
+    this.buttons.push({ id: 'retry', act: 'retry', x: cx - rw / 2, y: cy + ry, w: rw, h: rh });
+  }
+
+  statCard(x, y, w, h, label, value, highlight) {
+    const ctx = this.ctx;
+    roundRect(ctx, x, y, w, h, 16);
+    ctx.fillStyle = highlight ? '#FFF5DC' : 'rgba(246,238,243,0.8)';
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = highlight ? 'rgba(245,180,30,0.45)' : 'rgba(232,220,230,0.8)';
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = highlight ? '#B87A0A' : UI.inkSoft;
+    ctx.font = font(11);
+    ctx.fillText(label, x + w / 2, y + 16);
+    ctx.fillStyle = highlight ? '#D98A06' : UI.ink;
+    ctx.font = font(21, 'bold');
+    ctx.fillText(String(value), x + w / 2, y + 39);
+  }
+
+  drawCrownBadge(cx, cy, t) {
+    const ctx = this.ctx;
+    const r = 33;
+    ctx.save();
+    // 徽章外柔光
+    const glow = ctx.createRadialGradient(cx, cy, r * 0.5, cx, cy, r * 1.6);
+    glow.addColorStop(0, 'rgba(255,198,60,0.35)');
+    glow.addColorStop(1, 'rgba(255,198,60,0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r * 1.6, 0, TAU);
+    ctx.fill();
+
+    // 外环金圈
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, TAU);
+    const rg = ctx.createLinearGradient(cx, cy - r, cx, cy + r);
+    rg.addColorStop(0, '#FFE082');
+    rg.addColorStop(0.5, '#FFB51F');
+    rg.addColorStop(1, '#E08900');
+    ctx.fillStyle = rg;
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.stroke();
+
+    // 内白圆
+    ctx.beginPath();
+    ctx.arc(cx, cy, r - 5, 0, TAU);
+    ctx.fillStyle = '#FFF9EC';
+    ctx.fill();
+
+    // 皇冠(轻微上下呼吸)
+    const bob = Math.sin(t * 3) * 1;
+    crownPath(ctx, cx, cy + bob + 1, 40);
+    const cg = ctx.createLinearGradient(cx, cy - 14, cx, cy + 14);
+    cg.addColorStop(0, '#FFE082');
+    cg.addColorStop(1, '#F59E0B');
+    ctx.fillStyle = cg;
+    ctx.fill();
+    ctx.lineWidth = 1.4;
+    ctx.strokeStyle = '#D98A06';
+    ctx.stroke();
+
+    // 皇冠三颗小宝石点
+    ctx.fillStyle = '#FFF8E1';
+    for (const dx of [-12.5, 0, 12.5]) {
+      ctx.beginPath();
+      ctx.arc(cx + dx, cy - 11 + (dx === 0 ? -2 : 0) + bob, 2.2, 0, TAU);
+      ctx.fill();
+    }
+    ctx.restore();
   }
 
   // ---- 小工具 ----
@@ -792,17 +1367,17 @@ export class Renderer {
     return v;
   }
 
-  // 液体的横向渐变(左暗-受光-主色-右暗),呈圆柱体积感。按颜色和管宽缓存。
+  // 液体的横向渐变(左深折射 → 受光亮带 → 主色 → 右暗 → 右边缘微亮),呈圆柱体积感
   liquidGrad(colorId, tw) {
     const key = 'liq|' + colorId + '|' + Math.round(tw);
     const ctx = this.ctx;
     const pal = liquidOf(colorId);
     return this.cached(key, function () {
       const gr = ctx.createLinearGradient(0, 0, tw, 0);
-      gr.addColorStop(0, pal.dark);
-      gr.addColorStop(0.24, pal.light);
-      gr.addColorStop(0.52, pal.base);
-      gr.addColorStop(0.84, pal.dark);
+      gr.addColorStop(0, pal.deep || pal.dark);
+      gr.addColorStop(0.2, pal.light);
+      gr.addColorStop(0.46, pal.base);
+      gr.addColorStop(0.82, pal.dark || pal.deep);
       gr.addColorStop(1, pal.base);
       return gr;
     });

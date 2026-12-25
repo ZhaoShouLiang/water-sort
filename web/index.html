@@ -3,28 +3,30 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <title>水排序</title>
+  <title>琉璃水排序 · Water Sort</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     html, body { height: 100%; }
     body {
-      /* 页面底色与游戏画布同色系,桌面端舞台之外的留白也是暖色渐变 */
-      background: linear-gradient(160deg, #FFF3E9 0%, #F6E2D9 55%, #EED9E2 100%);
+      /* 桌面端背景:柔和暖紫暮色渐变,衬托奶油色游戏舞台 */
+      background: radial-gradient(1200px 800px at 20% 10%, #f7e4dc 0%, transparent 60%),
+                  radial-gradient(1000px 900px at 85% 90%, #e2dcf8 0%, transparent 55%),
+                  linear-gradient(145deg, #f4e8e6 0%, #ecdce7 100%);
       display: flex; align-items: center; justify-content: center;
       font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
       overflow: hidden;
     }
-    /* 舞台:手机上铺满全屏;桌面端居中成一块圆角"手机屏" */
     #stage {
       position: relative; width: 100%; height: 100%; overflow: hidden;
       -webkit-user-select: none; user-select: none;
     }
     canvas { display: block; touch-action: none; outline: none; }
     #toast {
-      position: absolute; left: 50%; bottom: 132px; transform: translate(-50%, 8px);
-      background: rgba(59,42,39,.86); color: #fff; padding: 9px 18px; border-radius: 20px;
-      font-size: 14px; opacity: 0; transition: opacity .22s, transform .22s;
+      position: absolute; left: 50%; bottom: 122px; transform: translate(-50%, 8px);
+      background: rgba(61,49,66,.88); color: #fff; padding: 9px 18px; border-radius: 20px;
+      font-size: 13px; letter-spacing: .3px; opacity: 0; transition: opacity .22s, transform .22s;
       pointer-events: none; white-space: nowrap; z-index: 9000;
+      box-shadow: 0 8px 24px rgba(61,49,66,.25);
     }
     #toast.show { opacity: 1; transform: translate(-50%, 0); }
     #error {
@@ -35,9 +37,13 @@
     #error:not(:empty) { display: block; }
     @media (min-width: 560px) and (min-height: 640px) {
       #stage {
-        width: 420px; height: min(860px, calc(100vh - 48px));
-        border-radius: 40px;
-        box-shadow: 0 30px 80px rgba(120,70,50,.28), 0 0 0 10px rgba(59,42,39,.92), 0 0 0 12px rgba(255,255,255,.18);
+        width: 400px; height: min(840px, calc(100vh - 56px));
+        border-radius: 44px;
+        box-shadow:
+          0 40px 90px -18px rgba(88, 52, 82, .38),
+          0 18px 36px -12px rgba(88, 52, 82, .22),
+          0 0 0 11px #2f2434,
+          0 0 0 12.5px rgba(255, 255, 255, .65);
       }
     }
   </style>

@@ -162,3 +162,32 @@ test('点空瓶或封瓶时摇晃并提示,不改变局面', () => {
   assert.equal(app.game.state.moves, 0);
   app.destroy();
 });
+
+test('最佳步数:通关后记录并在顶栏展示,刷新纪录时重新持久化', async () => {
+  const env = installFakeWx({ record: true });
+  const app = new GameApp({ parent: null });
+  env.step(10);
+  assert.deepEqual(app.renderer.bestMap, {}, '开局时没有最佳记录');
+
+  // 加载第 1 关,按求解器最优解走完
+  app.game.loadLevel(0);
+  env.step(5);
+  const { solve } = await import('../js/core/solver.js');
+  const res = solve(app.game.state.bottles, 3000000);
+  for (const mv of res.moves) {
+    env.tap(center(app, mv.from).x, center(app, mv.from).y);
+    env.step(2);
+    env.tap(center(app, mv.to).x, center(app, mv.to).y);
+    env.step(90);
+  }
+  env.step(120);
+  const best = app.game.state.moves;
+  assert.equal(app.renderer.bestMap[0], best, '最佳步数已写入 renderer.bestMap');
+  assert.equal(env.store.get('ws_best_moves')[0], best, '最佳步数已持久化到本地存储');
+
+  // 重开同一关,最佳成绩仍保留
+  app.loadLevel(0);
+  env.step(5);
+  assert.equal(app.renderer.bestMap[0], best, '重开后最佳步数仍保留');
+  app.destroy();
+});

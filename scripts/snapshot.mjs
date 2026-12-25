@@ -66,52 +66,55 @@ function findMove(app) {
 // ---- 场景 ----
 {
   const { env, app } = boot();
-  capture(env, '第1关 开局');
+  env.step(45); // 等试管入场动画完成
+  capture(env, '第1关 开局(晨光+置物架)');
   const c = center(app, 0);
   env.tap(c.x, c.y);
   env.step(25);
-  capture(env, '第1关 选中试管');
+  capture(env, '第1关 选中试管(柔光+底光晕)');
   const mv = findMove(app);
   env.tap(c.x, c.y); // 取消
-  env.step(5);
+  env.step(8);
   env.tap(center(app, mv.from).x, center(app, mv.from).y);
   env.step(3);
   env.tap(center(app, mv.to).x, center(app, mv.to).y);
-  env.step(27); // 举起 220ms + 倒水进行到一半
-  capture(env, '第1关 倒水中');
+  env.step(27); // 举起后倒水中:倾斜液面水平 + 弧水 + 涟漪
+  capture(env, '第1关 倒水中(水平液面+弧水)');
   env.step(100);
   app.game.hint();
   env.step(20);
-  capture(env, '第1关 提示');
+  capture(env, '第1关 提示(流动星光)');
   app.destroy();
 }
 {
   const { env, app } = boot();
-  playSome(app, env, 3); // 第 1 关最优解只有 6 步,走 3 步即中盘
+  app.loadLevel(5); // 多色关卡,瓶子更多颜色更丰富
+  env.step(40);
+  playSome(app, env, 4);
   env.step(30);
-  capture(env, '第1关 中盘');
+  capture(env, '第6关 中盘(多色弯月液层)');
   app.destroy();
 }
 {
   const { env, app } = boot();
-  playSome(app, env, 5); // 第 1 关最优解 6 步,先走 5 步
+  playSome(app, env, 5);
   const res = solve(app.game.state.bottles, 3000000);
   const mv = res.moves[0];
   env.tap(center(app, mv.from).x, center(app, mv.from).y);
   env.step(2);
   env.tap(center(app, mv.to).x, center(app, mv.to).y);
-  env.step(52); // 最后一滴刚落下,倒水动画结束
+  env.step(52);
   capture(env, '过关:最后一滴落下');
-  env.step(44); // 面板开始弹出
-  capture(env, '过关面板弹出中');
-  env.step(60);
-  capture(env, '过关面板');
+  env.step(40); // 皇冠徽章弹出 + 第一颗星刚点亮闪光
+  capture(env, '过关面板:皇冠弹出与星光');
+  env.step(70);
+  capture(env, '过关面板:完整三星');
   app.destroy();
 }
 {
   const { env, app } = boot();
   app.loadLevel(8); // 7 色 9 瓶,两行
-  env.step(6);
+  env.step(40);
   playSome(app, env, 7);
   app.game.addExtraBottle();
   env.step(60);
@@ -120,26 +123,27 @@ function findMove(app) {
 }
 {
   const { env, app } = boot();
-  app.loadLevel(11); // 8 色 1 空瓶
+  app.loadLevel(11);
   app.game.addExtraBottle();
   app.game.addExtraBottle();
-  env.step(3); // 等一帧让版面按 11 瓶重排
+  env.step(40);
   playSome(app, env, 9);
   capture(env, '第12关 终局 11 瓶三行');
   app.destroy();
 }
 {
   const { env, app } = boot({ width: 320, height: 568, dpr: 2 });
-  app.loadLevel(6); // 6 色 8 瓶
-  env.step(6);
+  app.loadLevel(6);
+  env.step(45);
   capture(env, '小屏 320x568 第7关');
   app.destroy();
 }
 {
-  const { env, app } = boot({ width: 420, height: 860, dpr: 2 });
+  const { env, app } = boot({ width: 400, height: 840, dpr: 2 });
+  env.step(45);
   playSome(app, env, 3);
   env.step(30);
-  capture(env, '桌面舞台 420x860');
+  capture(env, '桌面舞台 400x840');
   app.destroy();
 }
 
