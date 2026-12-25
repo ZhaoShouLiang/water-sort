@@ -78,6 +78,11 @@ export const sfx = {
   addBottle: () => tone(784, 0.1, 'triangle', 0.1, 0, 1047),
   // 按钮
   click: () => tone(560, 0.04, 'triangle', 0.06),
+  // 死局预警(轻柔的双音提醒,不刺耳)
+  deadlock: () => {
+    tone(523, 0.14, 'triangle', 0.07, 0);
+    tone(392, 0.2, 'sine', 0.08, 0.13);
+  },
   // 过关
   win: () => {
     const notes = [523, 659, 784, 1047];

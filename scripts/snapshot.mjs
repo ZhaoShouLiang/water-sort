@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { installFakeWx } from './fake-wx.mjs';
 import { GameApp } from '../js/app.js';
-import { solve } from '../js/core/solver.js';
+import { solve, probeSolvable } from '../js/core/solver.js';
 import { canPour } from '../js/core/state.js';
 
 const outDir = process.argv[2] || join(tmpdir(), 'water-sort-snap');
@@ -63,88 +63,115 @@ function findMove(app) {
   return null;
 }
 
-// ---- 场景 ----
+// 在指定关卡摆出一个确认无解的局面(含上一步撤销快照)
+function forceDeadlock(app, levelIndex) {
+  app.loadLevel(levelIndex);
+  for (let seed = 11; seed < 120; seed++) {
+    let s = seed;
+    const rnd = () => (s = (s * 1664525 + 1013904223) >>> 0) / 4294967296;
+    const st = { bottles: app.game.level.bottles.map((b) => b.slice()), moves: 0 };
+    let prev = st.bottles.map((b) => b.slice());
+    let dead = false;
+    for (let k = 0; k < 25; k++) {
+      prev = st.bottles.map((b) => b.slice());
+      const ms = [];
+      for (let i = 0; i < st.bottles.length; i++) for (let j = 0; j < st.bottles.length; j++) if (canPour(st, i, j)) ms.push([i, j]);
+      if (!ms.length) break;
+      const [i, j] = ms[Math.floor(rnd() * ms.length)];
+      const top = st.bottles[i][st.bottles[i].length - 1];
+      while (st.bottles[i].length && st.bottles[i][st.bottles[i].length - 1] === top && st.bottles[j].length < 4) st.bottles[j].push(st.bottles[i].pop());
+      if (probeSolvable(st.bottles, { maxNodes: 80000, maxMs: 80 }) === false) { dead = true; break; }
+    }
+    if (dead) {
+      app.game.history = [{ bottles: prev, moves: 0 }];
+      app.game.state.bottles = st.bottles.map((b) => b.slice());
+      app.game.state.moves = 5;
+      app.game.undoRemaining = 2;
+      app.checkDeadlock();
+      return true;
+    }
+  }
+  return false;
+}
+// ---- 场景(12 帧,每页 4 帧) ----
+// 页 1:液层修复 + 新手引导两步 + 目标高亮 + 倒水 + 多色中盘
 {
   const { env, app } = boot();
-  env.step(45); // 等试管入场动画完成
-  capture(env, '第1关 开局(晨光+置物架)');
-  const c = center(app, 0);
-  env.tap(c.x, c.y);
+  env.step(45);
+  capture(env, 'P1-1 第1关开局+新手引导①(混色正常)');
+  const d1 = app.tutorialViewData();
+  const c1 = center(app, d1.from);
+  env.tap(c1.x, c1.y);
   env.step(25);
-  capture(env, '第1关 选中试管(柔光+底光晕)');
-  const mv = findMove(app);
-  env.tap(c.x, c.y); // 取消
-  env.step(8);
-  env.tap(center(app, mv.from).x, center(app, mv.from).y);
-  env.step(3);
-  env.tap(center(app, mv.to).x, center(app, mv.to).y);
-  env.step(27); // 举起后倒水中:倾斜液面水平 + 弧水 + 涟漪
-  capture(env, '第1关 倒水中(水平液面+弧水)');
+  capture(env, 'P1-2 新手引导② + 合法目标微光');
+  const dNow = app.tutorialViewData();
+  const tTo = center(app, dNow.to);
+  env.tap(tTo.x, tTo.y); // 点推荐目标瓶开始真实倒水
+  env.step(28);
+  capture(env, 'P1-3 倒水中(倾斜分层与弧水)');
   env.step(100);
-  app.game.hint();
-  env.step(20);
-  capture(env, '第1关 提示(流动星光)');
+  capture(env, 'P1-4 第1关完成一步后(引导已毕业)');
   app.destroy();
 }
 {
   const { env, app } = boot();
-  app.loadLevel(5); // 多色关卡,瓶子更多颜色更丰富
+  app.loadLevel(4); // 第 5 关 5 色左右
   env.step(40);
   playSome(app, env, 4);
   env.step(30);
-  capture(env, '第6关 中盘(多色弯月液层)');
+  capture(env, 'P2-1 多色中盘(混色层叠分明)');
   app.destroy();
+
+  const b2 = boot();
+  forceDeadlock(b2.app, 250);
+  b2.env.step(30);
+  capture(b2.env, 'P2-2 死局预警(横幅+撤销金环)');
+  b2.app.destroy();
+
+  const b3 = boot();
+  forceDeadlock(b3.app, 120);
+  b3.app.game.undoRemaining = 0; // 免费次数用完的提示分支
+  b3.env.step(20);
+  capture(b3.env, 'P2-3 死局(免费撤销已用完文案)');
+  b3.app.destroy();
+
+  const b4 = boot({ width: 320, height: 568, dpr: 2 });
+  forceDeadlock(b4.app, 250);
+  b4.env.step(30);
+  capture(b4.env, 'P2-4 小屏 320x568 死局预警');
+  b4.app.destroy();
 }
 {
-  const { env, app } = boot();
-  playSome(app, env, 5);
-  const res = solve(app.game.state.bottles, 3000000);
-  const mv = res.moves[0];
-  env.tap(center(app, mv.from).x, center(app, mv.from).y);
-  env.step(2);
-  env.tap(center(app, mv.to).x, center(app, mv.to).y);
-  env.step(52);
-  capture(env, '过关:最后一滴落下');
-  env.step(40); // 皇冠徽章弹出 + 第一颗星刚点亮闪光
-  capture(env, '过关面板:皇冠弹出与星光');
-  env.step(70);
-  capture(env, '过关面板:完整三星');
-  app.destroy();
+  const fakeStars = { 0: 3, 1: 3, 2: 2, 3: 3, 4: 2, 5: 3, 6: 1, 7: 3, 8: 2, 9: 3, 10: 2, 11: 3, 12: 3, 13: 2, 14: 3 };
+  const b1 = boot();
+  Object.assign(b1.app.renderer.starMap, fakeStars);
+  b1.app.loadLevel(3);
+  b1.env.step(20);
+  b1.app.openSelect();
+  b1.env.step(5);
+  capture(b1.env, 'P3-1 选关页 第1章(星级+当前关框)');
+  b1.app.renderer.setSelectChapter(2);
+  b1.app.renderer.selectState.scrollY = 0;
+  b1.env.step(5);
+  capture(b1.env, 'P3-2 选关页 切到第3章大师');
+  b1.app.renderer.setSelectChapter(3);
+  b1.app.renderer.selectState.scrollY = 420; // 滚到炼狱章中部
+  b1.env.step(5);
+  capture(b1.env, 'P3-3 选关页 第4章滚动后');
+  b1.app.destroy();
+
+  const b2 = boot();
+  appSelect240(b2);
+  capture(b2.env, 'P3-4 第240关 两行满编(8色10瓶)');
+  b2.app.destroy();
+
+  // 第 13 帧:过关面板回归(放单独页或替换)
 }
-{
-  const { env, app } = boot();
-  app.loadLevel(8); // 7 色 9 瓶,两行
-  env.step(40);
-  playSome(app, env, 7);
-  app.game.addExtraBottle();
-  env.step(60);
-  capture(env, '第9关 两行 + 加瓶');
-  app.destroy();
-}
-{
-  const { env, app } = boot();
-  app.loadLevel(11);
-  app.game.addExtraBottle();
-  app.game.addExtraBottle();
-  env.step(40);
-  playSome(app, env, 9);
-  capture(env, '第12关 终局 11 瓶三行');
-  app.destroy();
-}
-{
-  const { env, app } = boot({ width: 320, height: 568, dpr: 2 });
-  app.loadLevel(6);
-  env.step(45);
-  capture(env, '小屏 320x568 第7关');
-  app.destroy();
-}
-{
-  const { env, app } = boot({ width: 400, height: 840, dpr: 2 });
-  env.step(45);
-  playSome(app, env, 3);
-  env.step(30);
-  capture(env, '桌面舞台 400x840');
-  app.destroy();
+function appSelect240(b) {
+  b.app.loadLevel(239);
+  b.env.step(40);
+  playSome(b.app, b.env, 6);
+  b.env.step(10);
 }
 
 // ---- 生成回放页 ----

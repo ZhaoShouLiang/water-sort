@@ -264,6 +264,23 @@ export function drawIcon(ctx, name, cx, cy, size, color, lineW) {
     ctx.lineTo(cx - s * 0.12, cy - s * 0.25);
     ctx.closePath();
     ctx.fill();
+  } else if (name === 'grid') {
+    const r = s * 0.07;
+    const d = s * 0.18;
+    const a = s * 0.26;
+    ctx.lineWidth = lw * 0.9;
+    for (const ox of [-d, d]) {
+      for (const oy of [-d, d]) {
+        roundRect(ctx, cx + ox - a / 2, cy + oy - a / 2, a, a, r);
+        ctx.stroke();
+      }
+    }
+  } else if (name === 'back') {
+    ctx.beginPath();
+    ctx.moveTo(cx + s * 0.14, cy - s * 0.28);
+    ctx.lineTo(cx - s * 0.16, cy);
+    ctx.lineTo(cx + s * 0.14, cy + s * 0.28);
+    ctx.stroke();
   } else if (name === 'arrowRight') {
     ctx.beginPath();
     ctx.moveTo(cx - s * 0.16, cy - s * 0.26);
